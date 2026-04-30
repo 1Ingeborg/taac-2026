@@ -11,8 +11,15 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --ns_groups_json "" \
     --emb_skip_threshold 1000000 \
     --num_workers 8 \
+    --split_mode timestamp \
+    --valid_ratio 0.1 \
+    --checkpoint_strategy epoch \
     "$@"
 
+
+    # --split_mode row_group/timestamp \
+    # --valid_ratio 0.1 \
+    # --checkpoint_strategy best/epoch \
 # ---- Alternative config: GroupNSTokenizer driven by ns_groups.json ----
 # Uses feature grouping from ns_groups.json (7 user groups + 4 item groups).
 # With d_model=64 and num_ns=12 (7 user_int + 1 user_dense + 4 item_int),
@@ -25,4 +32,6 @@ python3 -u "${SCRIPT_DIR}/train.py" \
 #     --num_queries 1 \
 #     --emb_skip_threshold 1000000 \
 #     --num_workers 8 \
+#     --split_mode timestamp \
+#     --checkpoint_strategy epoch \
 #     "$@"

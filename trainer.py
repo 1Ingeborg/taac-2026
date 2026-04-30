@@ -58,6 +58,7 @@ class PCVRHyFormerRankingTrainer:
         ns_groups_path: Optional[str] = None,
         eval_every_n_steps: int = 0,
         train_config: Optional[Dict[str, Any]] = None,
+        checkpoint_strategy: str = 'best',
     ) -> None:
         self.model: nn.Module = model
         self.train_loader: DataLoader = train_loader
@@ -107,16 +108,29 @@ class PCVRHyFormerRankingTrainer:
         self.ckpt_params: Dict[str, Any] = ckpt_params or {}
         self.eval_every_n_steps: int = eval_every_n_steps
         self.train_config: Optional[Dict[str, Any]] = train_config
+        if checkpoint_strategy not in {'best', 'epoch'}:
+            raise ValueError(
+                "checkpoint_strategy must be 'best' or 'epoch', "
+                f"got {checkpoint_strategy!r}")
+        self.checkpoint_strategy: str = checkpoint_strategy
 
         logging.info(f"PCVRHyFormerRankingTrainer loss_type={loss_type}, "
                      f"focal_alpha={focal_alpha}, focal_gamma={focal_gamma}, "
-                     f"reinit_sparse_after_epoch={reinit_sparse_after_epoch}")
+                     f"reinit_sparse_after_epoch={reinit_sparse_after_epoch}, "
+                     f"checkpoint_strategy={checkpoint_strategy}")
 
-    def _build_step_dir_name(self, global_step: int, is_best: bool = False) -> str:
+    def _build_step_dir_name(
+        self,
+        global_step: int,
+        is_best: bool = False,
+        epoch: Optional[int] = None,
+    ) -> str:
         """Build a checkpoint sub-directory name such as
-        ``global_step2500.layer=2.head=4.hidden=64[.best_model]``.
+        ``global_step2500.layer=2.head=4.hidden=64[.epoch=3][.best_model]``.
         """
         parts = [f"global_step{global_step}"]
+        if epoch is not None:
+            parts.append(f"epoch={epoch}")
         for key in ("layer", "head", "hidden"):
             if key in self.ckpt_params:
                 parts.append(f"{key}={self.ckpt_params[key]}")
@@ -172,6 +186,7 @@ class PCVRHyFormerRankingTrainer:
         global_step: int,
         is_best: bool = False,
         skip_model_file: bool = False,
+        epoch: Optional[int] = None,
     ) -> str:
         """Save ``model.pt`` plus sidecar files under a ``global_step`` sub-dir.
 
@@ -181,11 +196,14 @@ class PCVRHyFormerRankingTrainer:
             skip_model_file: if True, skip writing ``model.pt`` (because the
                 caller, e.g. EarlyStopping, has already persisted it to the
                 same path). Sidecar files are still (re)written.
+            epoch: optional epoch number included in the checkpoint directory
+                name for epoch-level checkpointing.
 
         Returns:
             The absolute path of the checkpoint directory.
         """
-        dir_name = self._build_step_dir_name(global_step, is_best=is_best)
+        dir_name = self._build_step_dir_name(
+            global_step, is_best=is_best, epoch=epoch)
         ckpt_dir = os.path.join(self.save_dir, dir_name)
         os.makedirs(ckpt_dir, exist_ok=True)
         if not skip_model_file:
@@ -323,9 +341,10 @@ class PCVRHyFormerRankingTrainer:
                         self.writer.add_scalar('AUC/valid', val_auc, total_step)
                         self.writer.add_scalar('LogLoss/valid', val_logloss, total_step)
 
-                    self._handle_validation_result(total_step, val_auc, val_logloss)
+                    if self.checkpoint_strategy == 'best':
+                        self._handle_validation_result(total_step, val_auc, val_logloss)
 
-                    if self.early_stopping.early_stop:
+                    if self.checkpoint_strategy == 'best' and self.early_stopping.early_stop:
                         logging.info(f"Early stopping at step {total_step}")
                         return
 
@@ -341,9 +360,12 @@ class PCVRHyFormerRankingTrainer:
                 self.writer.add_scalar('AUC/valid', val_auc, total_step)
                 self.writer.add_scalar('LogLoss/valid', val_logloss, total_step)
 
-            self._handle_validation_result(total_step, val_auc, val_logloss)
+            if self.checkpoint_strategy == 'epoch':
+                self._save_step_checkpoint(total_step, epoch=epoch)
+            else:
+                self._handle_validation_result(total_step, val_auc, val_logloss)
 
-            if self.early_stopping.early_stop:
+            if self.checkpoint_strategy == 'best' and self.early_stopping.early_stop:
                 logging.info(f"Early stopping at epoch {epoch}")
                 break
 

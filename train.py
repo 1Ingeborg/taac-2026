@@ -62,6 +62,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--patience', type=int, default=5,
                         help='Early-stopping patience '
                              '(number of validations without improvement)')
+    parser.add_argument('--checkpoint_strategy', type=str, default='best',
+                        choices=['best', 'epoch'],
+                        help='Checkpoint saving strategy: best saves only new '
+                             'best validation checkpoints with early stopping; '
+                             'epoch saves one checkpoint after every epoch and '
+                             'does not save best_model checkpoints')
     parser.add_argument('--seed', type=int, default=42,
                         help='Random seed')
     parser.add_argument('--device', type=str,
@@ -75,9 +81,14 @@ def parse_args() -> argparse.Namespace:
                         help='Shuffle buffer size, in units of batches. '
                              'Lower values reduce memory usage.')
     parser.add_argument('--train_ratio', type=float, default=1.0,
-                        help='Fraction of training Row Groups to use (takes the first N%)')
+                        help='Fraction of training Row Groups to use (takes the first N%%)')
     parser.add_argument('--valid_ratio', type=float, default=0.1,
                         help='Fraction of all Row Groups used for validation (takes the tail)')
+    parser.add_argument('--split_mode', type=str, default='row_group',
+                        choices=['row_group', 'timestamp'],
+                        help='Train/valid split mode: row_group keeps the original '
+                             'Parquet Row Group tail split; timestamp uses sample-level '
+                             'timestamp cutoff so validation contains the newest samples')
     parser.add_argument('--eval_every_n_steps', type=int, default=0,
                         help='Run validation every N steps '
                              '(0 = only at the end of each epoch)')
@@ -249,6 +260,7 @@ def main() -> None:
         buffer_batches=args.buffer_batches,
         seed=args.seed,
         seq_max_lens=seq_max_lens,
+        split_mode=args.split_mode,
     )
 
     # ---- NS groups ----
@@ -350,6 +362,7 @@ def main() -> None:
         ns_groups_path=args.ns_groups_json if args.ns_groups_json and os.path.exists(args.ns_groups_json) else None,
         eval_every_n_steps=args.eval_every_n_steps,
         train_config=vars(args),
+        checkpoint_strategy=args.checkpoint_strategy,
     )
 
     trainer.train()

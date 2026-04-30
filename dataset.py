@@ -19,6 +19,7 @@ import gc
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import torch
 import torch.multiprocessing
@@ -153,6 +154,9 @@ class PCVRParquetDataset(IterableDataset):
         row_group_range: Optional[Tuple[int, int]] = None,
         clip_vocab: bool = True,
         is_training: bool = True,
+        timestamp_min: Optional[int] = None,
+        timestamp_max: Optional[int] = None,
+        num_rows_override: Optional[int] = None,
     ) -> None:
         """
         Args:
@@ -170,6 +174,12 @@ class PCVRParquetDataset(IterableDataset):
             clip_vocab: if True, clip out-of-bound ids to 0; if False, raise.
             is_training: if True, derive ``label`` from ``label_type == 2``;
                 if False, return an all-zeros label column.
+            timestamp_min: inclusive lower timestamp bound for sample-level
+                filtering. ``None`` means no lower bound.
+            timestamp_max: exclusive upper timestamp bound for sample-level
+                filtering. ``None`` means no upper bound.
+            num_rows_override: exact row count after sample-level filtering,
+                used for logging when available.
         """
         super().__init__()
 
@@ -188,6 +198,9 @@ class PCVRParquetDataset(IterableDataset):
         self.buffer_batches = buffer_batches
         self.clip_vocab = clip_vocab
         self.is_training = is_training
+        self.timestamp_min = timestamp_min
+        self.timestamp_max = timestamp_max
+        self._num_rows_override = num_rows_override
         # Out-of-bound statistics:
         #   {(group, col_idx): {'count': N, 'max': M, 'min_oob': M, 'vocab': V}}
         self._oob_stats: Dict[Tuple[str, int], Dict[str, int]] = {}
@@ -203,7 +216,8 @@ class PCVRParquetDataset(IterableDataset):
             start, end = row_group_range
             self._rg_list = self._rg_list[start:end]
 
-        self.num_rows = sum(r[2] for r in self._rg_list)
+        raw_num_rows = sum(r[2] for r in self._rg_list)
+        self.num_rows = num_rows_override if num_rows_override is not None else raw_num_rows
 
         # Load schema.json.
         self._load_schema(schema_path, seq_max_lens or {})
@@ -331,6 +345,8 @@ class PCVRParquetDataset(IterableDataset):
 
     def __len__(self) -> int:
         # Ceiling per Row Group; this is an upper bound on the true batch count.
+        # Timestamp filtering happens inside each RecordBatch, so exact row counts
+        # do not map cleanly to the number of batches yielded by the iterator.
         return sum((n + self.batch_size - 1) // self.batch_size
                    for _, _, n in self._rg_list)
 
@@ -345,6 +361,9 @@ class PCVRParquetDataset(IterableDataset):
         for file_path, rg_idx, _ in rg_list:
             pf = pq.ParquetFile(file_path)
             for batch in pf.iter_batches(batch_size=self.batch_size, row_groups=[rg_idx]):
+                batch = self._filter_batch_by_timestamp(batch)
+                if batch.num_rows == 0:
+                    continue
                 batch_dict = self._convert_batch(batch)
                 if self.shuffle and self.buffer_batches > 1:
                     buffer.append(batch_dict)
@@ -359,6 +378,23 @@ class PCVRParquetDataset(IterableDataset):
 
         del buffer
         gc.collect()
+
+    def _filter_batch_by_timestamp(self, batch: "pa.RecordBatch") -> "pa.RecordBatch":
+        """Apply optional sample-level timestamp filtering to a RecordBatch."""
+        if self.timestamp_min is None and self.timestamp_max is None:
+            return batch
+
+        ts = batch.column(self._col_idx['timestamp'])
+        mask = None
+        if self.timestamp_min is not None:
+            lower = pc.greater_equal(
+                ts, pa.scalar(int(self.timestamp_min), type=ts.type))
+            mask = lower if mask is None else pc.and_(mask, lower)
+        if self.timestamp_max is not None:
+            upper = pc.less(
+                ts, pa.scalar(int(self.timestamp_max), type=ts.type))
+            mask = upper if mask is None else pc.and_(mask, upper)
+        return batch.filter(mask)
 
     def _flush_buffer(
         self, buffer: List[Dict[str, Any]]
@@ -669,6 +705,73 @@ class PCVRParquetDataset(IterableDataset):
         return result
 
 
+def _scan_timestamp_split(
+    pq_files: List[str],
+    valid_ratio: float,
+    train_ratio: float,
+) -> Dict[str, Optional[int]]:
+    """Compute sample-level timestamp split cutoffs from Parquet metadata/data.
+
+    The scan reads only the top-level ``timestamp`` column. The validation set
+    is the newest ``valid_ratio`` fraction of samples by timestamp.
+    """
+    if not 0.0 < valid_ratio < 1.0:
+        raise ValueError(f"valid_ratio must be in (0, 1), got {valid_ratio}")
+    if not 0.0 < train_ratio <= 1.0:
+        raise ValueError(f"train_ratio must be in (0, 1], got {train_ratio}")
+
+    ts_chunks = []
+    for f in pq_files:
+        pf = pq.ParquetFile(f)
+        for i in range(pf.metadata.num_row_groups):
+            table = pf.read_row_group(i, columns=['timestamp'])
+            ts = table['timestamp'].combine_chunks().to_numpy(zero_copy_only=False)
+            ts_chunks.append(ts.astype(np.int64, copy=False))
+
+    if not ts_chunks:
+        raise ValueError("No timestamp values found while building timestamp split")
+
+    all_ts = np.concatenate(ts_chunks)
+    total_rows = int(all_ts.size)
+    cut_idx = int(total_rows * (1.0 - valid_ratio))
+    cut_idx = max(0, min(total_rows - 1, cut_idx))
+    valid_cutoff = int(np.partition(all_ts, cut_idx)[cut_idx])
+
+    train_mask = all_ts < valid_cutoff
+    valid_mask = all_ts >= valid_cutoff
+
+    if train_ratio < 1.0:
+        train_ts = all_ts[train_mask]
+        if train_ts.size == 0:
+            raise ValueError(
+                "Timestamp split produced an empty train set before applying train_ratio")
+        train_cut_idx = int(train_ts.size * train_ratio)
+        train_cut_idx = max(0, min(train_ts.size - 1, train_cut_idx))
+        train_cutoff = int(np.partition(train_ts, train_cut_idx)[train_cut_idx])
+        train_mask = all_ts < train_cutoff
+    else:
+        train_cutoff = valid_cutoff
+
+    train_rows = int(train_mask.sum())
+    valid_rows = int(valid_mask.sum())
+    if train_rows == 0 or valid_rows == 0:
+        raise ValueError(
+            "Timestamp split produced an empty split: "
+            f"train_rows={train_rows}, valid_rows={valid_rows}, "
+            f"valid_cutoff={valid_cutoff}")
+
+    return {
+        'train_min': None,
+        'train_max': train_cutoff,
+        'valid_min': valid_cutoff,
+        'valid_max': None,
+        'train_rows': train_rows,
+        'valid_rows': valid_rows,
+        'total_rows': total_rows,
+        'valid_cutoff': valid_cutoff,
+    }
+
+
 def get_pcvr_data(
     data_dir: str,
     schema_path: str,
@@ -681,12 +784,18 @@ def get_pcvr_data(
     seed: int = 42,
     clip_vocab: bool = True,
     seq_max_lens: Optional[Dict[str, int]] = None,
+    split_mode: str = 'row_group',
     **kwargs: Any,
 ) -> Tuple[DataLoader, DataLoader, PCVRParquetDataset]:
     """Create train / valid DataLoaders from raw multi-column Parquet files.
 
-    The validation split is taken as the last ``valid_ratio`` fraction of Row
-    Groups (in the file order returned by ``glob``).
+    ``split_mode='row_group'`` takes validation from the last ``valid_ratio``
+    fraction of Row Groups (in the file order returned by ``glob``).
+
+    ``split_mode='timestamp'`` uses sample-level filtering: train contains
+    samples with ``timestamp < cutoff`` and validation contains samples with
+    ``timestamp >= cutoff``, where ``cutoff`` is the timestamp quantile that
+    leaves approximately ``valid_ratio`` of samples for validation.
 
     Returns:
         A tuple ``(train_loader, valid_loader, train_dataset)``. The third
@@ -698,6 +807,8 @@ def get_pcvr_data(
 
     import glob as _glob
     pq_files = sorted(_glob.glob(os.path.join(data_dir, '*.parquet')))
+    if not pq_files:
+        raise FileNotFoundError(f"No .parquet files in {data_dir}")
 
     rg_info = []
     for f in pq_files:
@@ -706,19 +817,48 @@ def get_pcvr_data(
             rg_info.append((f, i, pf.metadata.row_group(i).num_rows))
     total_rgs = len(rg_info)
 
-    n_valid_rgs = max(1, int(total_rgs * valid_ratio))
-    n_train_rgs = total_rgs - n_valid_rgs
+    if split_mode not in {'row_group', 'timestamp'}:
+        raise ValueError(
+            f"split_mode must be 'row_group' or 'timestamp', got {split_mode!r}")
 
-    # train_ratio: use only the first N% of the training Row Groups.
-    if train_ratio < 1.0:
-        n_train_rgs = max(1, int(n_train_rgs * train_ratio))
-        logging.info(f"train_ratio={train_ratio}: using {n_train_rgs} train Row Groups")
+    train_timestamp_min = None
+    train_timestamp_max = None
+    valid_timestamp_min = None
+    valid_timestamp_max = None
+    train_num_rows_override = None
+    valid_num_rows_override = None
 
-    train_rows = sum(r[2] for r in rg_info[:n_train_rgs])
-    valid_rows = sum(r[2] for r in rg_info[n_train_rgs:])
+    if split_mode == 'timestamp':
+        ts_split = _scan_timestamp_split(pq_files, valid_ratio, train_ratio)
+        n_train_rgs = total_rgs
+        train_rows = int(ts_split['train_rows'])
+        valid_rows = int(ts_split['valid_rows'])
+        train_timestamp_min = ts_split['train_min']
+        train_timestamp_max = ts_split['train_max']
+        valid_timestamp_min = ts_split['valid_min']
+        valid_timestamp_max = ts_split['valid_max']
+        train_num_rows_override = train_rows
+        valid_num_rows_override = valid_rows
 
-    logging.info(f"Row Group split: {n_train_rgs} train ({train_rows} rows), "
-                 f"{n_valid_rgs} valid ({valid_rows} rows)")
+        logging.info(
+            "Timestamp split: cutoff=%s, train=%s rows (timestamp < %s), "
+            "valid=%s rows (timestamp >= %s), total=%s rows",
+            ts_split['valid_cutoff'], train_rows, train_timestamp_max,
+            valid_rows, valid_timestamp_min, ts_split['total_rows'])
+    else:
+        n_valid_rgs = max(1, int(total_rgs * valid_ratio))
+        n_train_rgs = total_rgs - n_valid_rgs
+
+        # train_ratio: use only the first N% of the training Row Groups.
+        if train_ratio < 1.0:
+            n_train_rgs = max(1, int(n_train_rgs * train_ratio))
+            logging.info(f"train_ratio={train_ratio}: using {n_train_rgs} train Row Groups")
+
+        train_rows = sum(r[2] for r in rg_info[:n_train_rgs])
+        valid_rows = sum(r[2] for r in rg_info[n_train_rgs:])
+
+        logging.info(f"Row Group split: {n_train_rgs} train ({train_rows} rows), "
+                     f"{total_rgs - n_train_rgs} valid ({valid_rows} rows)")
 
     train_dataset = PCVRParquetDataset(
         parquet_path=data_dir,
@@ -729,6 +869,9 @@ def get_pcvr_data(
         buffer_batches=buffer_batches,
         row_group_range=(0, n_train_rgs),
         clip_vocab=clip_vocab,
+        timestamp_min=train_timestamp_min,
+        timestamp_max=train_timestamp_max,
+        num_rows_override=train_num_rows_override,
     )
 
     use_cuda = torch.cuda.is_available()
@@ -749,8 +892,11 @@ def get_pcvr_data(
         seq_max_lens=seq_max_lens,
         shuffle=False,
         buffer_batches=0,
-        row_group_range=(n_train_rgs, total_rgs),
+        row_group_range=(n_train_rgs, total_rgs) if split_mode == 'row_group' else None,
         clip_vocab=clip_vocab,
+        timestamp_min=valid_timestamp_min,
+        timestamp_max=valid_timestamp_max,
+        num_rows_override=valid_num_rows_override,
     )
     valid_loader = DataLoader(
         valid_dataset, batch_size=None,

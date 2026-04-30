@@ -1,0 +1,13 @@
+# Ignore everything by default. The repository currently tracks only the
+# source/config files explicitly unignored below; generated data, logs,
+# checkpoints, caches, and notes stay local.
+*
+
+!.gitignore
+!dataset.py
+!model.py
+!ns_groups.json
+!run.sh
+!train.py
+!trainer.py
+!utils.py
