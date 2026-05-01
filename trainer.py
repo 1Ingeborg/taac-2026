@@ -112,14 +112,21 @@ class PCVRHyFormerRankingTrainer:
                      f"focal_alpha={focal_alpha}, focal_gamma={focal_gamma}, "
                      f"reinit_sparse_after_epoch={reinit_sparse_after_epoch}")
 
-    def _build_step_dir_name(self, global_step: int, is_best: bool = False) -> str:
+    def _build_step_dir_name(
+        self,
+        global_step: int,
+        is_best: bool = False,
+        val_auc: Optional[float] = None,
+    ) -> str:
         """Build a checkpoint sub-directory name such as
-        ``global_step2500.layer=2.head=4.hidden=64[.best_model]``.
+        ``global_step2500.layer=2.head=4.hidden=64.auc=0.8123[.best_model]``.
         """
         parts = [f"global_step{global_step}"]
         for key in ("layer", "head", "hidden"):
             if key in self.ckpt_params:
                 parts.append(f"{key}={self.ckpt_params[key]}")
+        if val_auc is not None:
+            parts.append(f"auc={val_auc:.4f}")
         name = ".".join(parts)
         if is_best:
             name += ".best_model"
@@ -172,6 +179,7 @@ class PCVRHyFormerRankingTrainer:
         global_step: int,
         is_best: bool = False,
         skip_model_file: bool = False,
+        val_auc: Optional[float] = None,
     ) -> str:
         """Save ``model.pt`` plus sidecar files under a ``global_step`` sub-dir.
 
@@ -181,11 +189,17 @@ class PCVRHyFormerRankingTrainer:
             skip_model_file: if True, skip writing ``model.pt`` (because the
                 caller, e.g. EarlyStopping, has already persisted it to the
                 same path). Sidecar files are still (re)written.
+            val_auc: validation AUC included in the checkpoint directory name
+                when available.
 
         Returns:
             The absolute path of the checkpoint directory.
         """
-        dir_name = self._build_step_dir_name(global_step, is_best=is_best)
+        dir_name = self._build_step_dir_name(
+            global_step,
+            is_best=is_best,
+            val_auc=val_auc,
+        )
         ckpt_dir = os.path.join(self.save_dir, dir_name)
         os.makedirs(ckpt_dir, exist_ok=True)
         if not skip_model_file:
@@ -263,7 +277,11 @@ class PCVRHyFormerRankingTrainer:
         # save never leaks the unused path into EarlyStopping state.
         best_dir = os.path.join(
             self.save_dir,
-            self._build_step_dir_name(total_step, is_best=True),
+            self._build_step_dir_name(
+                total_step,
+                is_best=True,
+                val_auc=val_auc,
+            ),
         )
         self.early_stopping.checkpoint_path = os.path.join(best_dir, "model.pt")
 
@@ -284,7 +302,11 @@ class PCVRHyFormerRankingTrainer:
             self.early_stopping.checkpoint_path
         ):
             self._save_step_checkpoint(
-                total_step, is_best=True, skip_model_file=True)
+                total_step,
+                is_best=True,
+                skip_model_file=True,
+                val_auc=val_auc,
+            )
 
     def train(self) -> None:
         """Main training loop: iterates over epochs, performs step-level and
@@ -341,6 +363,7 @@ class PCVRHyFormerRankingTrainer:
                 self.writer.add_scalar('AUC/valid', val_auc, total_step)
                 self.writer.add_scalar('LogLoss/valid', val_logloss, total_step)
 
+            self._save_step_checkpoint(total_step, val_auc=val_auc)
             self._handle_validation_result(total_step, val_auc, val_logloss)
 
             if self.early_stopping.early_stop:
