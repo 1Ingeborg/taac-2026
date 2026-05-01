@@ -131,6 +131,14 @@ BUCKET_BOUNDARIES = np.array([
 # ``--use_time_buckets`` and derive the concrete bucket count from here.
 NUM_TIME_BUCKETS = len(BUCKET_BOUNDARIES) + 1
 
+# Absolute-time dense features derived from the current sample timestamp.
+# They are appended to user_dense_feats in this order:
+#   hour_sin, hour_cos, weekday_sin, weekday_cos, is_weekend
+ABS_TIME_DENSE_DIM = 5
+ABS_TIME_DENSE_FIDS = [-1001, -1002, -1003, -1004, -1005]
+SECONDS_PER_DAY = 24 * 60 * 60
+CHINA_TZ_OFFSET_SECONDS = 8 * 60 * 60
+
 
 class PCVRParquetDataset(IterableDataset):
     """PCVR dataset that reads raw multi-column Parquet directly.
@@ -295,6 +303,9 @@ class PCVRParquetDataset(IterableDataset):
         self.user_dense_schema: FeatureSchema = FeatureSchema()
         for fid, dim in self._user_dense_cols:
             self.user_dense_schema.add(fid, dim)
+        for fid in ABS_TIME_DENSE_FIDS:
+            self.user_dense_schema.add(fid, 1)
+        self._abs_time_dense_offset = self.user_dense_schema.total_dim - ABS_TIME_DENSE_DIM
 
         # ---- item_dense (empty) ----
         self.item_dense_schema: FeatureSchema = FeatureSchema()
@@ -502,6 +513,31 @@ class PCVRParquetDataset(IterableDataset):
 
         return padded
 
+    def _make_abs_time_dense(
+        self,
+        timestamps: "npt.NDArray[np.int64]",
+    ) -> "npt.NDArray[np.float32]":
+        """Build dense features from current sample timestamps in UTC+8."""
+        local_ts = timestamps + CHINA_TZ_OFFSET_SECONDS
+        day = local_ts // SECONDS_PER_DAY
+        second_of_day = local_ts % SECONDS_PER_DAY
+        hour = second_of_day // 3600
+
+        # Unix epoch 1970-01-01 was Thursday. With Monday=0, Thursday=3.
+        weekday = (day + 3) % 7
+        is_weekend = (weekday >= 5).astype(np.float32)
+
+        hour_angle = (2.0 * np.pi * hour.astype(np.float32)) / 24.0
+        weekday_angle = (2.0 * np.pi * weekday.astype(np.float32)) / 7.0
+
+        return np.stack([
+            np.sin(hour_angle),
+            np.cos(hour_angle),
+            np.sin(weekday_angle),
+            np.cos(weekday_angle),
+            is_weekend,
+        ], axis=1).astype(np.float32)
+
     def _convert_batch(self, batch: "pa.RecordBatch") -> Dict[str, Any]:
         """Convert an Arrow RecordBatch into a training-ready dict of tensors."""
         B = batch.num_rows
@@ -569,6 +605,9 @@ class PCVRParquetDataset(IterableDataset):
             col = batch.column(ci)
             padded = self._pad_varlen_float_column(col, dim, B)
             user_dense[:, offset:offset + dim] = padded
+        user_dense[:, self._abs_time_dense_offset:self._abs_time_dense_offset + ABS_TIME_DENSE_DIM] = (
+            self._make_abs_time_dense(timestamps)
+        )
 
         result = {
             'user_int_feats': torch.from_numpy(user_int.copy()),
