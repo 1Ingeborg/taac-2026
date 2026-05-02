@@ -1,2 +1,6 @@
 *
 !.gitignore
+!Evaluation/
+!Evaluation/**
+Evaluation/**/__pycache__/
+Evaluation/**/*.pyc
