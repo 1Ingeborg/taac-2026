@@ -26,7 +26,7 @@ class PCVRHyFormerRankingTrainer:
     """PCVRHyFormer trainer for pointwise binary classification.
 
     Uses PCVR data layout:
-    - user_int_feats, user_dense_feats
+    - user_int_feats, user_dense_feats, time_dense_feats
     - item_int_feats, item_dense_feats
     - seq_a, seq_b, seq_c, seq_d (each with *_len companion)
     - label (binary)
@@ -417,6 +417,15 @@ class PCVRHyFormerRankingTrainer:
             item_int_feats=device_batch['item_int_feats'],
             user_dense_feats=device_batch['user_dense_feats'],
             item_dense_feats=device_batch['item_dense_feats'],
+            time_dense_feats=device_batch.get(
+                'time_dense_feats',
+                torch.zeros(
+                    device_batch['user_int_feats'].shape[0],
+                    0,
+                    dtype=torch.float32,
+                    device=self.device,
+                ),
+            ),
             seq_data=seq_data,
             seq_lens=seq_lens,
             seq_time_buckets=seq_time_buckets,

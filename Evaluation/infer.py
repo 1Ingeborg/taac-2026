@@ -50,7 +50,7 @@ logging.basicConfig(
 _FALLBACK_MODEL_CFG = {
     'd_model': 64,
     'emb_dim': 64,
-    'num_queries': 1,
+    'num_queries': 2,
     'num_hyformer_blocks': 2,
     'num_heads': 4,
     'seq_encoder_type': 'transformer',
@@ -66,8 +66,8 @@ _FALLBACK_MODEL_CFG = {
     'emb_skip_threshold': 0,
     'seq_id_threshold': 10000,
     'ns_tokenizer_type': 'rankmixer',
-    'user_ns_tokens': 0,
-    'item_ns_tokens': 0,
+    'user_ns_tokens': 4,
+    'item_ns_tokens': 2,
 }
 
 _FALLBACK_SEQ_MAX_LENS = 'seq_a:256,seq_b:256,seq_c:512,seq_d:512'
@@ -226,6 +226,7 @@ def build_model(
         item_int_feature_specs=item_int_feature_specs,
         user_dense_dim=dataset.user_dense_schema.total_dim,
         item_dense_dim=dataset.item_dense_schema.total_dim,
+        time_dense_dim=dataset.time_dense_dim,
         seq_vocab_sizes=dataset.seq_domain_vocab_sizes,
         user_ns_groups=user_ns_groups,
         item_ns_groups=item_ns_groups,
@@ -297,6 +298,15 @@ def _batch_to_model_input(
         item_int_feats=device_batch['item_int_feats'],
         user_dense_feats=device_batch['user_dense_feats'],
         item_dense_feats=device_batch['item_dense_feats'],
+        time_dense_feats=device_batch.get(
+            'time_dense_feats',
+            torch.zeros(
+                device_batch['user_int_feats'].shape[0],
+                0,
+                dtype=torch.float32,
+                device=device,
+            ),
+        ),
         seq_data=seq_data,
         seq_lens=seq_lens,
         seq_time_buckets=seq_time_buckets,
@@ -381,12 +391,17 @@ def main() -> None:
     model.eval()
     logging.info("Model loaded successfully")
 
+    loader_kwargs: Dict[str, Any] = {}
+    if num_workers > 0:
+        loader_kwargs['prefetch_factor'] = 2
+        loader_kwargs['persistent_workers'] = True
+
     test_loader = DataLoader(
         test_dataset,
         batch_size=None,
         num_workers=num_workers,
-        prefetch_factor=2,
         pin_memory=torch.cuda.is_available(),
+        **loader_kwargs,
     )
 
     all_probs = []

@@ -90,7 +90,7 @@ def parse_args() -> argparse.Namespace:
                         help='Backbone hidden dimension (output size of each block)')
     parser.add_argument('--emb_dim', type=int, default=64,
                         help='Per-Embedding-table dimension (before projection)')
-    parser.add_argument('--num_queries', type=int, default=1,
+    parser.add_argument('--num_queries', type=int, default=2,
                         help='Number of Query tokens generated independently per sequence domain')
     parser.add_argument('--num_hyformer_blocks', type=int, default=2,
                         help='Number of stacked MultiSeqHyFormerBlock layers')
@@ -187,10 +187,10 @@ def parse_args() -> argparse.Namespace:
                              'group = project each group to one token, '
                              'rankmixer = concatenate all embeddings then split into '
                              'equal-size chunks (token count is tunable)')
-    parser.add_argument('--user_ns_tokens', type=int, default=0,
+    parser.add_argument('--user_ns_tokens', type=int, default=4,
                         help='Number of user NS tokens in rankmixer mode '
                              '(0 = automatically use the number of user groups)')
-    parser.add_argument('--item_ns_tokens', type=int, default=0,
+    parser.add_argument('--item_ns_tokens', type=int, default=2,
                         help='Number of item NS tokens in rankmixer mode '
                              '(0 = automatically use the number of item groups)')
 
@@ -278,6 +278,7 @@ def main() -> None:
         "item_int_feature_specs": item_int_feature_specs,
         "user_dense_dim": pcvr_dataset.user_dense_schema.total_dim,
         "item_dense_dim": pcvr_dataset.item_dense_schema.total_dim,
+        "time_dense_dim": pcvr_dataset.time_dense_dim,
         "seq_vocab_sizes": pcvr_dataset.seq_domain_vocab_sizes,
         "user_ns_groups": user_ns_groups,
         "item_ns_groups": item_ns_groups,
@@ -309,7 +310,7 @@ def main() -> None:
     num_sequences = len(pcvr_dataset.seq_domains)
     num_ns = model.num_ns
     T = args.num_queries * num_sequences + num_ns
-    logging.info(f"PCVRHyFormer model created: num_ns={num_ns}, T={T}, d_model={args.d_model}, rank_mixer_mode={args.rank_mixer_mode}")
+    logging.info(f"PCVRHyFormer model created: num_ns={num_ns}, T={T}, d_model={args.d_model}, rank_mixer_mode={args.rank_mixer_mode}, time_dense_dim={pcvr_dataset.time_dense_dim}")
     logging.info(f"User NS groups: {user_ns_groups}")
     logging.info(f"Item NS groups: {item_ns_groups}")
     total_params = sum(p.numel() for p in model.parameters())

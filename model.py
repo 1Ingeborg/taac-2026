@@ -13,6 +13,7 @@ class ModelInput(NamedTuple):
     item_int_feats: torch.Tensor
     user_dense_feats: torch.Tensor
     item_dense_feats: torch.Tensor
+    time_dense_feats: torch.Tensor
     seq_data: dict        # {domain: tensor [B, S, L]}
     seq_lens: dict        # {domain: tensor [B]}
     seq_time_buckets: dict  # {domain: tensor [B, L]}
@@ -1203,6 +1204,7 @@ class PCVRHyFormer(nn.Module):
         item_int_feature_specs: List[Tuple[int, int, int]],
         user_dense_dim: int,
         item_dense_dim: int,
+        time_dense_dim: int,
         seq_vocab_sizes: "dict[str, List[int]]",  # {domain: [vocab_size_per_fid, ...]}
         # NS grouping config (grouped by fid index)
         user_ns_groups: List[List[int]],
@@ -1311,9 +1313,18 @@ class PCVRHyFormer(nn.Module):
                 nn.LayerNorm(d_model),
             )
 
+        # Time/context dense feature projection (if available)
+        self.has_time_dense = time_dense_dim > 0
+        if self.has_time_dense:
+            self.time_dense_proj = nn.Sequential(
+                nn.Linear(time_dense_dim, d_model),
+                nn.LayerNorm(d_model),
+            )
+
         # Total NS token count
         self.num_ns = (num_user_ns + (1 if self.has_user_dense else 0)
-                       + num_item_ns + (1 if self.has_item_dense else 0))
+                       + num_item_ns + (1 if self.has_item_dense else 0)
+                       + (1 if self.has_time_dense else 0))
 
         # ================== Check d_model % T == 0 constraint (full mode only) ==================
         T = num_queries * self.num_sequences + self.num_ns
@@ -1645,6 +1656,9 @@ class PCVRHyFormer(nn.Module):
         if self.has_item_dense:
             item_dense_tok = F.silu(self.item_dense_proj(inputs.item_dense_feats)).unsqueeze(1)  # (B, 1, D)
             ns_parts.append(item_dense_tok)
+        if self.has_time_dense:
+            time_dense_tok = F.silu(self.time_dense_proj(inputs.time_dense_feats)).unsqueeze(1)  # (B, 1, D)
+            ns_parts.append(time_dense_tok)
 
         ns_tokens = torch.cat(ns_parts, dim=1)  # (B, num_ns, D)
 
@@ -1688,6 +1702,9 @@ class PCVRHyFormer(nn.Module):
         if self.has_item_dense:
             item_dense_tok = F.silu(self.item_dense_proj(inputs.item_dense_feats)).unsqueeze(1)
             ns_parts.append(item_dense_tok)
+        if self.has_time_dense:
+            time_dense_tok = F.silu(self.time_dense_proj(inputs.time_dense_feats)).unsqueeze(1)
+            ns_parts.append(time_dense_tok)
 
         ns_tokens = torch.cat(ns_parts, dim=1)
 
