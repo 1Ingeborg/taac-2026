@@ -13,6 +13,7 @@ import os
 import json
 import argparse
 import logging
+import math
 from pathlib import Path
 from typing import List, Tuple
 
@@ -56,6 +57,11 @@ def parse_args() -> argparse.Namespace:
                         help='Batch size for both training and validation')
     parser.add_argument('--lr', type=float, default=1e-4,
                         help='Learning rate for dense parameters (AdamW)')
+    parser.add_argument('--lr_warmup_epoch_pct', '--lr_warmup_pct',
+                        dest='lr_warmup_epoch_pct', type=float, default=10.0,
+                        help='Linearly warm up dense and sparse learning rates '
+                             'once at training start over the first N percent '
+                             'of one training epoch (0 = disabled)')
     parser.add_argument('--num_epochs', type=int, default=999,
                         help='Maximum number of training epochs '
                              '(typically terminated earlier by early stopping)')
@@ -75,7 +81,7 @@ def parse_args() -> argparse.Namespace:
                         help='Shuffle buffer size, in units of batches. '
                              'Lower values reduce memory usage.')
     parser.add_argument('--train_ratio', type=float, default=1.0,
-                        help='Fraction of training Row Groups to use (takes the first N%)')
+                        help='Fraction of training Row Groups to use (takes the first N%%)')
     parser.add_argument('--valid_ratio', type=float, default=0.1,
                         help='Fraction of all Row Groups used for validation (takes the tail)')
     parser.add_argument('--eval_every_n_steps', type=int, default=0,
@@ -250,6 +256,19 @@ def main() -> None:
         seed=args.seed,
         seq_max_lens=seq_max_lens,
     )
+    if args.lr_warmup_epoch_pct < 0:
+        raise ValueError("--lr_warmup_epoch_pct must be non-negative")
+    lr_warmup_steps = 0
+    if args.lr_warmup_epoch_pct > 0:
+        lr_warmup_steps = max(
+            1,
+            math.ceil(len(train_loader) * args.lr_warmup_epoch_pct / 100.0),
+        )
+    logging.info(
+        f"LR warmup: epoch_pct={args.lr_warmup_epoch_pct}, "
+        f"steps={lr_warmup_steps}, "
+        f"steps_per_epoch={len(train_loader)}"
+    )
 
     # ---- NS groups ----
     if args.ns_groups_json and os.path.exists(args.ns_groups_json):
@@ -333,6 +352,7 @@ def main() -> None:
         train_loader=train_loader,
         valid_loader=valid_loader,
         lr=args.lr,
+        lr_warmup_steps=lr_warmup_steps,
         num_epochs=args.num_epochs,
         device=args.device,
         save_dir=args.ckpt_dir,

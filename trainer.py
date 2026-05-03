@@ -41,6 +41,7 @@ class PCVRHyFormerRankingTrainer:
         train_loader: DataLoader,
         valid_loader: DataLoader,
         lr: float,
+        lr_warmup_steps: int,
         num_epochs: int,
         device: str,
         save_dir: str,
@@ -63,6 +64,8 @@ class PCVRHyFormerRankingTrainer:
         self.train_loader: DataLoader = train_loader
         self.valid_loader: DataLoader = valid_loader
         self.writer = writer
+        self.lr: float = lr
+        self.lr_warmup_steps: int = lr_warmup_steps
         # schema_path is copied alongside every checkpoint so that infer.py can
         # rebuild the exact same feature schema the model was trained with.
         self.schema_path: Optional[str] = schema_path
@@ -110,7 +113,32 @@ class PCVRHyFormerRankingTrainer:
 
         logging.info(f"PCVRHyFormerRankingTrainer loss_type={loss_type}, "
                      f"focal_alpha={focal_alpha}, focal_gamma={focal_gamma}, "
-                     f"reinit_sparse_after_epoch={reinit_sparse_after_epoch}")
+                     f"reinit_sparse_after_epoch={reinit_sparse_after_epoch}, "
+                     f"lr_warmup_steps={lr_warmup_steps}")
+
+    def _set_optimizer_lr(self, optimizer: torch.optim.Optimizer, lr: float) -> None:
+        """Set all parameter groups in an optimizer to the same learning rate."""
+        for group in optimizer.param_groups:
+            group['lr'] = lr
+
+    def _apply_lr_warmup(self, total_step: int) -> Tuple[float, Optional[float]]:
+        """Apply linear LR warmup for the current optimizer step.
+
+        Warmup is disabled when ``lr_warmup_steps`` is 0. Step counting starts at
+        1, so the first update uses ``base_lr / lr_warmup_steps`` and reaches the
+        configured base LR exactly at ``lr_warmup_steps``.
+        """
+        if self.lr_warmup_steps <= 0:
+            return self.lr, self.sparse_lr if self.sparse_optimizer is not None else None
+
+        warmup_scale = min(1.0, total_step / self.lr_warmup_steps)
+        dense_lr = self.lr * warmup_scale
+        sparse_lr = self.sparse_lr * warmup_scale
+        self._set_optimizer_lr(self.dense_optimizer, dense_lr)
+        if self.sparse_optimizer is not None:
+            self._set_optimizer_lr(self.sparse_optimizer, sparse_lr)
+            return dense_lr, sparse_lr
+        return dense_lr, None
 
     def _build_step_dir_name(
         self,
@@ -323,12 +351,24 @@ class PCVRHyFormerRankingTrainer:
             loss_sum = 0.0
 
             for step, batch in train_pbar:
-                loss = self._train_step(batch)
                 total_step += 1
+                loss = self._train_step(batch, total_step)
                 loss_sum += loss
 
                 if self.writer:
                     self.writer.add_scalar('Loss/train', loss, total_step)
+                    if self.lr_warmup_steps > 0:
+                        self.writer.add_scalar(
+                            'LearningRate/dense',
+                            self.dense_optimizer.param_groups[0]['lr'],
+                            total_step,
+                        )
+                        if self.sparse_optimizer is not None:
+                            self.writer.add_scalar(
+                                'LearningRate/sparse',
+                                self.sparse_optimizer.param_groups[0]['lr'],
+                                total_step,
+                            )
 
                 train_pbar.set_postfix({"loss": f"{loss:.4f}"})
 
@@ -389,6 +429,7 @@ class PCVRHyFormerRankingTrainer:
                 self.sparse_optimizer = torch.optim.Adagrad(
                     sparse_params, lr=self.sparse_lr, weight_decay=self.sparse_weight_decay
                 )
+                self._apply_lr_warmup(total_step)
                 # Restore optimizer state for low-cardinality embeddings only.
                 restored = 0
                 for p in sparse_params:
@@ -422,8 +463,9 @@ class PCVRHyFormerRankingTrainer:
             seq_time_buckets=seq_time_buckets,
         )
 
-    def _train_step(self, batch: Dict[str, Any]) -> float:
+    def _train_step(self, batch: Dict[str, Any], total_step: int) -> float:
         """Run a single training step and return the scalar loss value."""
+        self._apply_lr_warmup(total_step)
         device_batch = self._batch_to_device(batch)
         label = device_batch['label'].float()
 
