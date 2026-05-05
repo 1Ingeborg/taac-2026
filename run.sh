@@ -3,11 +3,14 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 export PYTHONPATH="${SCRIPT_DIR}:${PYTHONPATH}"
 
 # ---- Active config: RankMixer NS tokenizer (no ns_groups.json required) ----
+# Typed dense groups add two extra NS tokens, so full RankMixer's d_model % T
+# constraint is not guaranteed. ffn_only keeps the shared FFN fusion path.
 python3 -u "${SCRIPT_DIR}/train.py" \
     --ns_tokenizer_type rankmixer \
     --user_ns_tokens 5 \
     --item_ns_tokens 2 \
     --num_queries 2 \
+    --rank_mixer_mode ffn_only \
     --ns_groups_json "" \
     --emb_skip_threshold 1000000 \
     --num_workers 8 \

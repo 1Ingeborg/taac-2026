@@ -68,6 +68,11 @@ _FALLBACK_MODEL_CFG = {
     'ns_tokenizer_type': 'rankmixer',
     'user_ns_tokens': 0,
     'item_ns_tokens': 0,
+    'use_dense_groups': True,
+    'use_semantic_seq': True,
+    'use_domain_embedding': True,
+    'use_domain_gate': True,
+    'use_crossnet_head': True,
 }
 
 _FALLBACK_SEQ_MAX_LENS = 'seq_a:256,seq_b:256,seq_c:512,seq_d:512'
@@ -229,6 +234,8 @@ def build_model(
         seq_vocab_sizes=dataset.seq_domain_vocab_sizes,
         user_ns_groups=user_ns_groups,
         item_ns_groups=item_ns_groups,
+        user_dense_feature_specs=dataset.user_dense_schema.entries,
+        seq_feature_ids=dataset.sideinfo_fids,
         **model_cfg,
     ).to(device)
 
@@ -381,12 +388,15 @@ def main() -> None:
     model.eval()
     logging.info("Model loaded successfully")
 
+    loader_kwargs: Dict[str, Any] = {}
+    if num_workers > 0:
+        loader_kwargs['prefetch_factor'] = 2
     test_loader = DataLoader(
         test_dataset,
         batch_size=None,
         num_workers=num_workers,
-        prefetch_factor=2,
         pin_memory=torch.cuda.is_available(),
+        **loader_kwargs,
     )
 
     all_probs = []

@@ -194,6 +194,28 @@ def parse_args() -> argparse.Namespace:
                         help='Number of item NS tokens in rankmixer mode '
                              '(0 = automatically use the number of item groups)')
 
+    # Typed heterogeneity modules.
+    parser.add_argument('--use_dense_groups', action='store_true', default=True,
+                        help='Split user dense features into typed NS tokens')
+    parser.add_argument('--no_dense_groups', dest='use_dense_groups', action='store_false',
+                        help='Use the legacy single Linear projection for all user_dense features')
+    parser.add_argument('--use_semantic_seq', action='store_true', default=True,
+                        help='Use per-domain item/action/stat sequence tokenization')
+    parser.add_argument('--no_semantic_seq', dest='use_semantic_seq', action='store_false',
+                        help='Use the legacy concat+project sequence tokenizer')
+    parser.add_argument('--use_domain_embedding', action='store_true', default=True,
+                        help='Add learned domain-type embeddings to sequence tokens')
+    parser.add_argument('--no_domain_embedding', dest='use_domain_embedding', action='store_false',
+                        help='Disable learned domain-type sequence embeddings')
+    parser.add_argument('--use_domain_gate', action='store_true', default=True,
+                        help='Apply post-backbone domain summary gating to NS tokens')
+    parser.add_argument('--no_domain_gate', dest='use_domain_gate', action='store_false',
+                        help='Disable post-backbone domain summary gating')
+    parser.add_argument('--use_crossnet_head', action='store_true', default=True,
+                        help='Use mean-pooled NS tokens with LowRankCrossNet prediction head')
+    parser.add_argument('--no_crossnet_head', dest='use_crossnet_head', action='store_false',
+                        help='Use the legacy Q-token projection and MLP classifier')
+
     args = parser.parse_args()
 
     # Environment variables take precedence.
@@ -281,6 +303,8 @@ def main() -> None:
         "seq_vocab_sizes": pcvr_dataset.seq_domain_vocab_sizes,
         "user_ns_groups": user_ns_groups,
         "item_ns_groups": item_ns_groups,
+        "user_dense_feature_specs": pcvr_dataset.user_dense_schema.entries,
+        "seq_feature_ids": pcvr_dataset.sideinfo_fids,
         "d_model": args.d_model,
         "emb_dim": args.emb_dim,
         "num_queries": args.num_queries,
@@ -301,6 +325,11 @@ def main() -> None:
         "ns_tokenizer_type": args.ns_tokenizer_type,
         "user_ns_tokens": args.user_ns_tokens,
         "item_ns_tokens": args.item_ns_tokens,
+        "use_dense_groups": args.use_dense_groups,
+        "use_semantic_seq": args.use_semantic_seq,
+        "use_domain_embedding": args.use_domain_embedding,
+        "use_domain_gate": args.use_domain_gate,
+        "use_crossnet_head": args.use_crossnet_head,
     }
 
     model = PCVRHyFormer(**model_args).to(args.device)
