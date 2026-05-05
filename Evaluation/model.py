@@ -1228,7 +1228,6 @@ class AlignedUserDenseTokenizer(nn.Module):
         self.paired_fids: List[int] = []
         id_embs = []
         dense_projs = []
-        pos_embs = []
         pair_projs = []
         pair_attns = []
 
@@ -1258,9 +1257,8 @@ class AlignedUserDenseTokenizer(nn.Module):
                 None if skip else nn.Embedding(int(vocab_size) + 1, emb_dim, padding_idx=0)
             )
             dense_projs.append(nn.Linear(1, emb_dim))
-            pos_embs.append(nn.Embedding(int(int_length) + 1, emb_dim, padding_idx=0))
             pair_projs.append(nn.Sequential(
-                nn.Linear(emb_dim * 3, emb_dim),
+                nn.Linear(emb_dim * 2, emb_dim),
                 nn.LayerNorm(emb_dim),
                 nn.SiLU(),
             ))
@@ -1276,7 +1274,6 @@ class AlignedUserDenseTokenizer(nn.Module):
                 self._id_emb_index.append(real_idx)
                 real_idx += 1
         self.dense_projs = nn.ModuleList(dense_projs)
-        self.pos_embs = nn.ModuleList(pos_embs)
         self.pair_projs = nn.ModuleList(pair_projs)
         self.pair_attns = nn.ModuleList(pair_attns)
 
@@ -1308,9 +1305,6 @@ class AlignedUserDenseTokenizer(nn.Module):
         for emb in self.id_embs:
             nn.init.xavier_normal_(emb.weight.data)
             emb.weight.data[0, :] = 0
-        for emb in self.pos_embs:
-            nn.init.xavier_normal_(emb.weight.data)
-            emb.weight.data[0, :] = 0
 
     @staticmethod
     def _signed_log1p(x: torch.Tensor) -> torch.Tensor:
@@ -1337,11 +1331,7 @@ class AlignedUserDenseTokenizer(nn.Module):
                 id_emb = self.id_embs[real_idx](int_vals)
 
             dense_emb = self.dense_projs[idx](dense_vals)
-            pos_ids = torch.arange(1, length + 1, device=user_dense_feats.device)
-            pos_ids = pos_ids.unsqueeze(0).expand(B, -1)
-            pos_emb = self.pos_embs[idx](pos_ids)
-
-            pair_emb = torch.cat([id_emb, dense_emb, pos_emb], dim=-1)
+            pair_emb = torch.cat([id_emb, dense_emb], dim=-1)
             pair_emb = self.pair_projs[idx](pair_emb)
 
             valid_mask = (int_vals != 0) | (dense_vals.squeeze(-1) != 0)
