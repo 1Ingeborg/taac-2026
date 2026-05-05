@@ -38,6 +38,15 @@ def build_feature_specs(
     return specs
 
 
+def build_dense_feature_specs(schema: FeatureSchema) -> List[Tuple[int, int, int]]:
+    """Build dense specs as ``[(fid, offset, length), ...]``.
+
+    The model needs fid-aware dense offsets so user dense can be split into:
+    raw user-vector fids 61/87 and dense arrays paired with user int fids.
+    """
+    return [(fid, offset, length) for fid, offset, length in schema.entries]
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="PCVRHyFormer Training")
 
@@ -279,6 +288,8 @@ def main() -> None:
         "user_dense_dim": pcvr_dataset.user_dense_schema.total_dim,
         "item_dense_dim": pcvr_dataset.item_dense_schema.total_dim,
         "seq_vocab_sizes": pcvr_dataset.seq_domain_vocab_sizes,
+        "user_int_feature_fids": pcvr_dataset.user_int_schema.feature_ids,
+        "user_dense_feature_specs": build_dense_feature_specs(pcvr_dataset.user_dense_schema),
         "user_ns_groups": user_ns_groups,
         "item_ns_groups": item_ns_groups,
         "d_model": args.d_model,

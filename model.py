@@ -18,6 +18,50 @@ class ModelInput(NamedTuple):
     seq_time_buckets: dict  # {domain: tensor [B, L]}
 
 
+RAW_USER_DENSE_FIDS = (61, 87)
+PAIR_USER_DENSE_FIDS = (62, 63, 64, 65, 66, 89, 90, 91)
+
+
+def _dense_weighted_pool(
+    emb_all: torch.Tensor,
+    vals: torch.Tensor,
+    dense_feats: Optional[torch.Tensor] = None,
+    dense_slice: Optional[Tuple[int, int]] = None,
+) -> torch.Tensor:
+    """Pool a multi-value int feature, optionally weighted by its dense pair.
+
+    The paired dense arrays are aligned with the int arrays by fid. We keep the
+    original masked mean as a fallback when the dense side is missing or all
+    zero, so existing non-paired int features preserve their previous behavior.
+    """
+    mask = (vals != 0).to(emb_all.dtype).unsqueeze(-1)
+    count = mask.sum(dim=1).clamp(min=1)
+    unweighted = (emb_all * mask).sum(dim=1) / count
+
+    if dense_feats is None or dense_slice is None:
+        return unweighted
+
+    dense_offset, dense_len = dense_slice
+    if dense_len <= 0:
+        return unweighted
+
+    use_len = min(vals.shape[1], dense_len)
+    if use_len <= 0:
+        return unweighted
+
+    emb_use = emb_all[:, :use_len, :]
+    vals_use = vals[:, :use_len]
+    weights = dense_feats[:, dense_offset:dense_offset + use_len].to(emb_all.dtype)
+    valid = (vals_use != 0).to(emb_all.dtype)
+
+    weighted_den = (weights.abs() * valid).sum(dim=1, keepdim=True)
+    weighted = (
+        emb_use * weights.unsqueeze(-1) * valid.unsqueeze(-1)
+    ).sum(dim=1) / weighted_den.clamp(min=1e-6)
+
+    return torch.where(weighted_den > 0, weighted, unweighted)
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # Rotary Position Embedding (RoPE)
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -995,12 +1039,14 @@ class GroupNSTokenizer(nn.Module):
 
     def __init__(self, feature_specs: List[Tuple[int, int, int]],
                  groups: List[List[int]], emb_dim: int, d_model: int,
-                 emb_skip_threshold: int = 0) -> None:
+                 emb_skip_threshold: int = 0,
+                 dense_pair_map: Optional[dict] = None) -> None:
         super().__init__()
         self.feature_specs = feature_specs
         self.groups = groups
         self.emb_dim = emb_dim
         self.emb_skip_threshold = emb_skip_threshold
+        self.dense_pair_map = dense_pair_map or {}
 
         # One embedding table per fid (None if skipped by emb_skip_threshold
         # or if vocab_size <= 0 / no vocab info).
@@ -1031,7 +1077,11 @@ class GroupNSTokenizer(nn.Module):
             for group in groups
         ])
 
-    def forward(self, int_feats: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        int_feats: torch.Tensor,
+        dense_feats: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         """Embeds and projects grouped discrete features into NS tokens.
 
         Args:
@@ -1051,16 +1101,16 @@ class GroupNSTokenizer(nn.Module):
                     fid_emb = int_feats.new_zeros(int_feats.shape[0], self.emb_dim)
                 else:
                     emb_layer = self.embs[emb_real_idx]
-                    if length == 1:
+                    dense_slice = self.dense_pair_map.get(fid_idx)
+                    if length == 1 and dense_slice is None:
                         # Single-value feature: direct lookup
                         fid_emb = emb_layer(int_feats[:, offset].long())  # (B, emb_dim)
                     else:
-                        # Multi-value feature: lookup then mean pooling (ignoring padding=0)
+                        # Multi-value feature: lookup then masked mean or dense-weighted pooling.
                         vals = int_feats[:, offset:offset + length].long()  # (B, length)
                         emb_all = emb_layer(vals)  # (B, length, emb_dim)
-                        mask = (vals != 0).float().unsqueeze(-1)  # (B, length, 1)
-                        count = mask.sum(dim=1).clamp(min=1)  # (B, 1)
-                        fid_emb = (emb_all * mask).sum(dim=1) / count  # (B, emb_dim)
+                        fid_emb = _dense_weighted_pool(
+                            emb_all, vals, dense_feats, dense_slice)
                 fid_embs.append(fid_emb)
             cat_emb = torch.cat(fid_embs, dim=-1)  # (B, num_fids*emb_dim)
             tokens.append(F.silu(proj(cat_emb)).unsqueeze(1))  # (B, 1, D)
@@ -1083,6 +1133,7 @@ class RankMixerNSTokenizer(nn.Module):
         d_model: int,
         num_ns_tokens: int,
         emb_skip_threshold: int = 0,
+        dense_pair_map: Optional[dict] = None,
     ) -> None:
         """Initializes RankMixerNSTokenizer.
 
@@ -1100,6 +1151,7 @@ class RankMixerNSTokenizer(nn.Module):
         self.emb_dim = emb_dim
         self.num_ns_tokens = num_ns_tokens
         self.emb_skip_threshold = emb_skip_threshold
+        self.dense_pair_map = dense_pair_map or {}
 
         # One embedding table per fid (None if skipped by emb_skip_threshold
         # or if vocab_size <= 0 / no vocab info).
@@ -1145,7 +1197,11 @@ class RankMixerNSTokenizer(nn.Module):
             f"num_ns_tokens={num_ns_tokens}, pad={self._pad_size}"
         )
 
-    def forward(self, int_feats: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        int_feats: torch.Tensor,
+        dense_feats: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         """Embeds all features, concatenates, splits, and projects.
 
         Args:
@@ -1164,14 +1220,14 @@ class RankMixerNSTokenizer(nn.Module):
                     fid_emb = int_feats.new_zeros(int_feats.shape[0], self.emb_dim)
                 else:
                     emb_layer = self.embs[emb_real_idx]
-                    if length == 1:
+                    dense_slice = self.dense_pair_map.get(fid_idx)
+                    if length == 1 and dense_slice is None:
                         fid_emb = emb_layer(int_feats[:, offset].long())
                     else:
                         vals = int_feats[:, offset:offset + length].long()
                         emb_all = emb_layer(vals)
-                        mask = (vals != 0).float().unsqueeze(-1)
-                        count = mask.sum(dim=1).clamp(min=1)
-                        fid_emb = (emb_all * mask).sum(dim=1) / count
+                        fid_emb = _dense_weighted_pool(
+                            emb_all, vals, dense_feats, dense_slice)
                 all_embs.append(fid_emb)
 
         cat_emb = torch.cat(all_embs, dim=-1)  # (B, total_emb_dim)
@@ -1207,6 +1263,8 @@ class PCVRHyFormer(nn.Module):
         # NS grouping config (grouped by fid index)
         user_ns_groups: List[List[int]],
         item_ns_groups: List[List[int]],
+        user_int_feature_fids: Optional[List[int]] = None,
+        user_dense_feature_specs: Optional[List[Tuple[int, int, int]]] = None,
         # Model hyperparameters
         d_model: int = 64,
         emb_dim: int = 64,
@@ -1246,6 +1304,24 @@ class PCVRHyFormer(nn.Module):
         self.ns_tokenizer_type = ns_tokenizer_type
 
         # ================== NS Tokens Construction ==================
+        if user_int_feature_fids is None:
+            user_int_feature_fids = list(range(len(user_int_feature_specs)))
+
+        dense_spec_by_fid = {}
+        if user_dense_feature_specs is not None:
+            dense_spec_by_fid = {
+                int(fid): (int(offset), int(length))
+                for fid, offset, length in user_dense_feature_specs
+            }
+
+        user_fid_to_idx = {
+            int(fid): idx for idx, fid in enumerate(user_int_feature_fids)
+        }
+        user_dense_pair_map = {
+            user_fid_to_idx[fid]: dense_spec_by_fid[fid]
+            for fid in PAIR_USER_DENSE_FIDS
+            if fid in user_fid_to_idx and fid in dense_spec_by_fid
+        }
 
         if ns_tokenizer_type == 'group':
             # Original: one NS token per group
@@ -1255,6 +1331,7 @@ class PCVRHyFormer(nn.Module):
                 emb_dim=emb_dim,
                 d_model=d_model,
                 emb_skip_threshold=emb_skip_threshold,
+                dense_pair_map=user_dense_pair_map,
             )
             num_user_ns = len(user_ns_groups)
 
@@ -1280,6 +1357,7 @@ class PCVRHyFormer(nn.Module):
                 d_model=d_model,
                 num_ns_tokens=user_ns_tokens,
                 emb_skip_threshold=emb_skip_threshold,
+                dense_pair_map=user_dense_pair_map,
             )
             num_user_ns = user_ns_tokens
 
@@ -1295,11 +1373,22 @@ class PCVRHyFormer(nn.Module):
         else:
             raise ValueError(f"Unknown ns_tokenizer_type: {ns_tokenizer_type}")
 
-        # User dense feature projection (if available)
-        self.has_user_dense = user_dense_dim > 0
+        if user_dense_feature_specs is None:
+            self.user_raw_dense_slices = [(0, user_dense_dim)] if user_dense_dim > 0 else []
+        else:
+            self.user_raw_dense_slices = [
+                dense_spec_by_fid[fid]
+                for fid in RAW_USER_DENSE_FIDS
+                if fid in dense_spec_by_fid
+            ]
+        self.user_raw_dense_dim = sum(length for _, length in self.user_raw_dense_slices)
+
+        # User dense projection: only raw user-vector fids (61/87) become this token.
+        # Fids paired with user_int are consumed inside the user tokenizer above.
+        self.has_user_dense = self.user_raw_dense_dim > 0
         if self.has_user_dense:
             self.user_dense_proj = nn.Sequential(
-                nn.Linear(user_dense_dim, d_model),
+                nn.Linear(self.user_raw_dense_dim, d_model),
                 nn.LayerNorm(d_model),
             )
 
@@ -1450,6 +1539,18 @@ class PCVRHyFormer(nn.Module):
                 t = len(tokenizer._emb_index)
                 if f > 0:
                     logging.info(f"emb_skip_threshold={emb_skip_threshold}: {name} skipped {f}/{t} features")
+
+    def _build_user_dense_token(self, user_dense_feats: torch.Tensor) -> torch.Tensor:
+        """Build the single raw user-dense NS token from fids 61/87."""
+        if len(self.user_raw_dense_slices) == 1:
+            offset, length = self.user_raw_dense_slices[0]
+            raw_dense = user_dense_feats[:, offset:offset + length]
+        else:
+            raw_dense = torch.cat([
+                user_dense_feats[:, offset:offset + length]
+                for offset, length in self.user_raw_dense_slices
+            ], dim=-1)
+        return F.silu(self.user_dense_proj(raw_dense)).unsqueeze(1)
 
     def _init_params(self) -> None:
         """Applies Xavier initialization to all embedding weights."""
@@ -1634,12 +1735,13 @@ class PCVRHyFormer(nn.Module):
     def forward(self, inputs: ModelInput) -> torch.Tensor:
         """Runs the forward pass of the PCVRHyFormer model."""
         # 1. NS tokens: grouped projection
-        user_ns = self.user_ns_tokenizer(inputs.user_int_feats)   # (B, num_user_groups, D)
+        user_ns = self.user_ns_tokenizer(
+            inputs.user_int_feats, inputs.user_dense_feats)   # (B, num_user_groups, D)
         item_ns = self.item_ns_tokenizer(inputs.item_int_feats)   # (B, num_item_groups, D)
 
         ns_parts = [user_ns]
         if self.has_user_dense:
-            user_dense_tok = F.silu(self.user_dense_proj(inputs.user_dense_feats)).unsqueeze(1)  # (B, 1, D)
+            user_dense_tok = self._build_user_dense_token(inputs.user_dense_feats)  # (B, 1, D)
             ns_parts.append(user_dense_tok)
         ns_parts.append(item_ns)
         if self.has_item_dense:
@@ -1677,12 +1779,12 @@ class PCVRHyFormer(nn.Module):
     def predict(self, inputs: ModelInput) -> Tuple[torch.Tensor, torch.Tensor]:
         """Runs inference without dropout, returning both logits and embeddings."""
         # Reuses forward logic but without dropout
-        user_ns = self.user_ns_tokenizer(inputs.user_int_feats)
+        user_ns = self.user_ns_tokenizer(inputs.user_int_feats, inputs.user_dense_feats)
         item_ns = self.item_ns_tokenizer(inputs.item_int_feats)
 
         ns_parts = [user_ns]
         if self.has_user_dense:
-            user_dense_tok = F.silu(self.user_dense_proj(inputs.user_dense_feats)).unsqueeze(1)
+            user_dense_tok = self._build_user_dense_token(inputs.user_dense_feats)
             ns_parts.append(user_dense_tok)
         ns_parts.append(item_ns)
         if self.has_item_dense:

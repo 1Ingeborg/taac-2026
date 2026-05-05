@@ -94,6 +94,11 @@ def build_feature_specs(
     return specs
 
 
+def build_dense_feature_specs(schema: FeatureSchema) -> List[Tuple[int, int, int]]:
+    """Build dense specs as ``[(fid, offset, length), ...]``."""
+    return [(fid, offset, length) for fid, offset, length in schema.entries]
+
+
 def _parse_seq_max_lens(sml_str: str) -> Dict[str, int]:
     """Parse a string like ``'seq_a:256,seq_b:256,...'`` into a dict."""
     seq_max_lens: Dict[str, int] = {}
@@ -227,6 +232,8 @@ def build_model(
         user_dense_dim=dataset.user_dense_schema.total_dim,
         item_dense_dim=dataset.item_dense_schema.total_dim,
         seq_vocab_sizes=dataset.seq_domain_vocab_sizes,
+        user_int_feature_fids=dataset.user_int_schema.feature_ids,
+        user_dense_feature_specs=build_dense_feature_specs(dataset.user_dense_schema),
         user_ns_groups=user_ns_groups,
         item_ns_groups=item_ns_groups,
         **model_cfg,
@@ -381,12 +388,16 @@ def main() -> None:
     model.eval()
     logging.info("Model loaded successfully")
 
+    loader_kwargs = {}
+    if num_workers > 0:
+        loader_kwargs['prefetch_factor'] = 2
+
     test_loader = DataLoader(
         test_dataset,
         batch_size=None,
         num_workers=num_workers,
-        prefetch_factor=2,
         pin_memory=torch.cuda.is_available(),
+        **loader_kwargs,
     )
 
     all_probs = []
