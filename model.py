@@ -5,7 +5,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from typing import List, NamedTuple, Tuple, Optional, Union
+from typing import Dict, List, NamedTuple, Tuple, Optional, Union
 
 
 class ModelInput(NamedTuple):
@@ -1189,6 +1189,198 @@ class RankMixerNSTokenizer(nn.Module):
         return torch.cat(tokens, dim=1)  # (B, num_ns_tokens, d_model)
 
 
+class AlignedUserDenseTokenizer(nn.Module):
+    """Builds one user dense token while preserving int/dense element alignment.
+
+    Some user fids appear in both ``user_int_feats`` and ``user_dense_feats``.
+    For those fids, the j-th int value and j-th dense value describe the same
+    underlying signal. This tokenizer binds them before pooling instead of
+    projecting all dense features as one flat vector.
+    """
+
+    DEFAULT_ALIGNED_FIDS = (62, 63, 64, 65, 66, 89, 90, 91)
+
+    def __init__(
+        self,
+        user_int_feature_specs: List[Tuple[int, int, int]],
+        user_int_feature_ids: List[int],
+        user_dense_feature_specs: List[Tuple[int, int, int]],
+        emb_dim: int,
+        d_model: int,
+        aligned_fids: Optional[List[int]] = None,
+        emb_skip_threshold: int = 0,
+    ) -> None:
+        super().__init__()
+
+        self.emb_dim = emb_dim
+        self.d_model = d_model
+        self.aligned_fids = tuple(aligned_fids or self.DEFAULT_ALIGNED_FIDS)
+
+        int_by_fid: Dict[int, Tuple[int, int, int]] = {
+            int(fid): spec for fid, spec in zip(user_int_feature_ids, user_int_feature_specs)
+        }
+        dense_by_fid: Dict[int, Tuple[int, int]] = {
+            int(fid): (int(offset), int(length))
+            for fid, offset, length in user_dense_feature_specs
+        }
+
+        self.paired_specs: List[Tuple[int, int, int, int, int]] = []
+        self.paired_fids: List[int] = []
+        id_embs = []
+        dense_projs = []
+        pos_embs = []
+        pair_projs = []
+        pair_attns = []
+
+        for fid in self.aligned_fids:
+            if fid not in int_by_fid or fid not in dense_by_fid:
+                continue
+            vocab_size, int_offset, int_length = int_by_fid[fid]
+            dense_offset, dense_length = dense_by_fid[fid]
+            if int_length != dense_length:
+                raise ValueError(
+                    f"user_int_feats_{fid} length={int_length} does not match "
+                    f"user_dense_feats_{fid} length={dense_length}; cannot preserve "
+                    "element-wise alignment."
+                )
+
+            self.paired_specs.append((
+                int(fid), int(vocab_size), int(int_offset),
+                int(dense_offset), int(int_length),
+            ))
+            self.paired_fids.append(int(fid))
+
+            skip = (
+                int(vocab_size) <= 0
+                or (emb_skip_threshold > 0 and int(vocab_size) > emb_skip_threshold)
+            )
+            id_embs.append(
+                None if skip else nn.Embedding(int(vocab_size) + 1, emb_dim, padding_idx=0)
+            )
+            dense_projs.append(nn.Linear(1, emb_dim))
+            pos_embs.append(nn.Embedding(int(int_length) + 1, emb_dim, padding_idx=0))
+            pair_projs.append(nn.Sequential(
+                nn.Linear(emb_dim * 3, emb_dim),
+                nn.LayerNorm(emb_dim),
+                nn.SiLU(),
+            ))
+            pair_attns.append(nn.Linear(emb_dim, 1))
+
+        self.id_embs = nn.ModuleList([e for e in id_embs if e is not None])
+        self._id_emb_index: List[int] = []
+        real_idx = 0
+        for emb in id_embs:
+            if emb is None:
+                self._id_emb_index.append(-1)
+            else:
+                self._id_emb_index.append(real_idx)
+                real_idx += 1
+        self.dense_projs = nn.ModuleList(dense_projs)
+        self.pos_embs = nn.ModuleList(pos_embs)
+        self.pair_projs = nn.ModuleList(pair_projs)
+        self.pair_attns = nn.ModuleList(pair_attns)
+
+        paired_set = set(self.paired_fids)
+        self.unpaired_dense_specs: List[Tuple[int, int, int]] = [
+            (int(fid), int(offset), int(length))
+            for fid, offset, length in user_dense_feature_specs
+            if int(fid) not in paired_set
+        ]
+        self.unpaired_dense_projs = nn.ModuleList([
+            nn.Sequential(
+                nn.Linear(length, emb_dim),
+                nn.LayerNorm(emb_dim),
+                nn.SiLU(),
+            )
+            for _, _, length in self.unpaired_dense_specs
+        ])
+
+        self.num_components = len(self.paired_specs) + len(self.unpaired_dense_specs)
+        if self.num_components <= 0:
+            raise ValueError("AlignedUserDenseTokenizer requires at least one dense component")
+
+        self.output_proj = nn.Sequential(
+            nn.Linear(self.num_components * emb_dim, d_model),
+            nn.LayerNorm(d_model),
+        )
+
+    def reset_parameters(self) -> None:
+        for emb in self.id_embs:
+            nn.init.xavier_normal_(emb.weight.data)
+            emb.weight.data[0, :] = 0
+        for emb in self.pos_embs:
+            nn.init.xavier_normal_(emb.weight.data)
+            emb.weight.data[0, :] = 0
+
+    @staticmethod
+    def _signed_log1p(x: torch.Tensor) -> torch.Tensor:
+        return torch.sign(x) * torch.log1p(torch.abs(x))
+
+    def forward(
+        self,
+        user_int_feats: torch.Tensor,
+        user_dense_feats: torch.Tensor,
+    ) -> torch.Tensor:
+        """Returns one token of shape ``(B, 1, d_model)``."""
+        B = user_dense_feats.shape[0]
+        components = []
+
+        for idx, (_, _, int_offset, dense_offset, length) in enumerate(self.paired_specs):
+            int_vals = user_int_feats[:, int_offset:int_offset + length].long()
+            dense_vals = user_dense_feats[:, dense_offset:dense_offset + length]
+            dense_vals = self._signed_log1p(dense_vals).unsqueeze(-1)
+
+            real_idx = self._id_emb_index[idx]
+            if real_idx == -1:
+                id_emb = user_dense_feats.new_zeros(B, length, self.emb_dim)
+            else:
+                id_emb = self.id_embs[real_idx](int_vals)
+
+            dense_emb = self.dense_projs[idx](dense_vals)
+            pos_ids = torch.arange(1, length + 1, device=user_dense_feats.device)
+            pos_ids = pos_ids.unsqueeze(0).expand(B, -1)
+            pos_emb = self.pos_embs[idx](pos_ids)
+
+            pair_emb = torch.cat([id_emb, dense_emb, pos_emb], dim=-1)
+            pair_emb = self.pair_projs[idx](pair_emb)
+
+            valid_mask = (int_vals != 0) | (dense_vals.squeeze(-1) != 0)
+            scores = self.pair_attns[idx](pair_emb).squeeze(-1)
+            scores = scores.masked_fill(~valid_mask, -1e4)
+            weights = F.softmax(scores, dim=-1) * valid_mask.float()
+            weights = weights / weights.sum(dim=-1, keepdim=True).clamp(min=1e-6)
+            components.append((pair_emb * weights.unsqueeze(-1)).sum(dim=1))
+
+        for (fid, offset, length), proj in zip(self.unpaired_dense_specs, self.unpaired_dense_projs):
+            dense_vals = user_dense_feats[:, offset:offset + length]
+            present = dense_vals.abs().sum(dim=-1, keepdim=True) > 0
+            components.append(proj(dense_vals) * present.float())
+
+        dense_context = torch.cat(components, dim=-1)
+        return F.silu(self.output_proj(dense_context)).unsqueeze(1)
+
+    def reinit_high_cardinality_params(
+        self,
+        cardinality_threshold: int,
+    ) -> Tuple["set[int]", int, int]:
+        reinit_ptrs = set()
+        reinit_count = 0
+        skip_count = 0
+        for idx, (_, vocab_size, _, _, _) in enumerate(self.paired_specs):
+            real_idx = self._id_emb_index[idx]
+            if real_idx == -1:
+                continue
+            emb = self.id_embs[real_idx]
+            if int(vocab_size) > cardinality_threshold:
+                nn.init.xavier_normal_(emb.weight.data)
+                emb.weight.data[0, :] = 0
+                reinit_ptrs.add(emb.weight.data_ptr())
+                reinit_count += 1
+            else:
+                skip_count += 1
+        return reinit_ptrs, reinit_count, skip_count
+
+
 class PCVRHyFormer(nn.Module):
     """PCVRHyFormer model for post-click conversion rate prediction.
 
@@ -1229,6 +1421,9 @@ class PCVRHyFormer(nn.Module):
         ns_tokenizer_type: str = 'rankmixer',
         user_ns_tokens: int = 0,
         item_ns_tokens: int = 0,
+        user_int_feature_ids: Optional[List[int]] = None,
+        user_dense_feature_specs: Optional[List[Tuple[int, int, int]]] = None,
+        aligned_user_dense_fids: Optional[List[int]] = None,
     ) -> None:
         super().__init__()
 
@@ -1295,13 +1490,28 @@ class PCVRHyFormer(nn.Module):
         else:
             raise ValueError(f"Unknown ns_tokenizer_type: {ns_tokenizer_type}")
 
-        # User dense feature projection (if available)
+        # User dense feature projection (if available). When dense feature
+        # layout is provided, use the alignment-aware tokenizer so shared
+        # int/dense fids are bound element-wise before pooling.
         self.has_user_dense = user_dense_dim > 0
         if self.has_user_dense:
-            self.user_dense_proj = nn.Sequential(
-                nn.Linear(user_dense_dim, d_model),
-                nn.LayerNorm(d_model),
-            )
+            if user_int_feature_ids is not None and user_dense_feature_specs is not None:
+                self.user_dense_tokenizer = AlignedUserDenseTokenizer(
+                    user_int_feature_specs=user_int_feature_specs,
+                    user_int_feature_ids=user_int_feature_ids,
+                    user_dense_feature_specs=user_dense_feature_specs,
+                    emb_dim=emb_dim,
+                    d_model=d_model,
+                    aligned_fids=aligned_user_dense_fids,
+                    emb_skip_threshold=emb_skip_threshold,
+                )
+                self.user_dense_proj = None
+            else:
+                self.user_dense_tokenizer = None
+                self.user_dense_proj = nn.Sequential(
+                    nn.Linear(user_dense_dim, d_model),
+                    nn.LayerNorm(d_model),
+                )
 
         # Item dense feature projection (if available)
         self.has_item_dense = item_dense_dim > 0
@@ -1463,6 +1673,9 @@ class PCVRHyFormer(nn.Module):
                 nn.init.xavier_normal_(emb.weight.data)
                 emb.weight.data[0, :] = 0
 
+        if self.has_user_dense and self.user_dense_tokenizer is not None:
+            self.user_dense_tokenizer.reset_parameters()
+
         if self.num_time_buckets > 0:
             nn.init.xavier_normal_(self.time_embedding.weight.data)
             self.time_embedding.weight.data[0, :] = 0
@@ -1519,6 +1732,13 @@ class PCVRHyFormer(nn.Module):
                     reinit_count += 1
                 else:
                     skip_count += 1
+
+        if self.has_user_dense and self.user_dense_tokenizer is not None:
+            ptrs, count, skipped = self.user_dense_tokenizer.reinit_high_cardinality_params(
+                cardinality_threshold)
+            reinit_ptrs.update(ptrs)
+            reinit_count += count
+            skip_count += skipped
 
         # time_embedding is always preserved
         if self.num_time_buckets > 0:
@@ -1631,6 +1851,14 @@ class PCVRHyFormer(nn.Module):
 
         return output
 
+    def _build_user_dense_token(self, inputs: ModelInput) -> torch.Tensor:
+        if self.user_dense_tokenizer is not None:
+            return self.user_dense_tokenizer(
+                inputs.user_int_feats,
+                inputs.user_dense_feats,
+            )
+        return F.silu(self.user_dense_proj(inputs.user_dense_feats)).unsqueeze(1)
+
     def forward(self, inputs: ModelInput) -> torch.Tensor:
         """Runs the forward pass of the PCVRHyFormer model."""
         # 1. NS tokens: grouped projection
@@ -1639,8 +1867,7 @@ class PCVRHyFormer(nn.Module):
 
         ns_parts = [user_ns]
         if self.has_user_dense:
-            user_dense_tok = F.silu(self.user_dense_proj(inputs.user_dense_feats)).unsqueeze(1)  # (B, 1, D)
-            ns_parts.append(user_dense_tok)
+            ns_parts.append(self._build_user_dense_token(inputs))
         ns_parts.append(item_ns)
         if self.has_item_dense:
             item_dense_tok = F.silu(self.item_dense_proj(inputs.item_dense_feats)).unsqueeze(1)  # (B, 1, D)
@@ -1682,8 +1909,7 @@ class PCVRHyFormer(nn.Module):
 
         ns_parts = [user_ns]
         if self.has_user_dense:
-            user_dense_tok = F.silu(self.user_dense_proj(inputs.user_dense_feats)).unsqueeze(1)
-            ns_parts.append(user_dense_tok)
+            ns_parts.append(self._build_user_dense_token(inputs))
         ns_parts.append(item_ns)
         if self.has_item_dense:
             item_dense_tok = F.silu(self.item_dense_proj(inputs.item_dense_feats)).unsqueeze(1)

@@ -281,6 +281,8 @@ def main() -> None:
         "seq_vocab_sizes": pcvr_dataset.seq_domain_vocab_sizes,
         "user_ns_groups": user_ns_groups,
         "item_ns_groups": item_ns_groups,
+        "user_int_feature_ids": pcvr_dataset.user_int_schema.feature_ids,
+        "user_dense_feature_specs": pcvr_dataset.user_dense_schema.entries,
         "d_model": args.d_model,
         "emb_dim": args.emb_dim,
         "num_queries": args.num_queries,
