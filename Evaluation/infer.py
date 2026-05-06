@@ -26,7 +26,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
-from dataset import FeatureSchema, PCVRParquetDataset, NUM_TIME_BUCKETS
+from dataset import FeatureSchema, PCVRParquetDataset, NUM_TIME_BUCKETS, SEQ_TIME_CYCLE_DIM
 from model import PCVRHyFormer, ModelInput
 
 
@@ -60,6 +60,7 @@ _FALLBACK_MODEL_CFG = {
     'seq_causal': False,
     'action_num': 1,
     'num_time_buckets': NUM_TIME_BUCKETS,
+    'seq_time_cycle_dim': SEQ_TIME_CYCLE_DIM,
     'rank_mixer_mode': 'full',
     'use_rope': False,
     'rope_base': 10000.0,
@@ -147,6 +148,17 @@ def resolve_model_cfg(train_config: Dict[str, Any]) -> Dict[str, Any]:
                 cfg[key] = _FALLBACK_MODEL_CFG[key]
                 logging.warning(
                     f"train_config missing both 'num_time_buckets' and 'use_time_buckets', "
+                    f"using fallback = {cfg[key]}")
+            continue
+        if key == 'seq_time_cycle_dim':
+            if 'seq_time_cycle_dim' in train_config:
+                cfg[key] = train_config['seq_time_cycle_dim']
+            elif 'use_seq_time_cycles' in train_config:
+                cfg[key] = SEQ_TIME_CYCLE_DIM if train_config['use_seq_time_cycles'] else 0
+            else:
+                cfg[key] = _FALLBACK_MODEL_CFG[key]
+                logging.warning(
+                    f"train_config missing both 'seq_time_cycle_dim' and 'use_seq_time_cycles', "
                     f"using fallback = {cfg[key]}")
             continue
 
@@ -284,6 +296,7 @@ def _batch_to_model_input(
     seq_data: Dict[str, torch.Tensor] = {}
     seq_lens: Dict[str, torch.Tensor] = {}
     seq_time_buckets: Dict[str, torch.Tensor] = {}
+    seq_time_cycles: Dict[str, torch.Tensor] = {}
     for domain in seq_domains:
         seq_data[domain] = device_batch[domain]
         seq_lens[domain] = device_batch[f'{domain}_len']
@@ -291,6 +304,9 @@ def _batch_to_model_input(
         seq_time_buckets[domain] = device_batch.get(
             f'{domain}_time_bucket',
             torch.zeros(B, L, dtype=torch.long, device=device))
+        seq_time_cycles[domain] = device_batch.get(
+            f'{domain}_time_cycle',
+            torch.zeros(B, L, 0, dtype=torch.float32, device=device))
 
     return ModelInput(
         user_int_feats=device_batch['user_int_feats'],
@@ -300,6 +316,7 @@ def _batch_to_model_input(
         seq_data=seq_data,
         seq_lens=seq_lens,
         seq_time_buckets=seq_time_buckets,
+        seq_time_cycles=seq_time_cycles,
     )
 
 
@@ -381,12 +398,17 @@ def main() -> None:
     model.eval()
     logging.info("Model loaded successfully")
 
+    loader_kwargs: Dict[str, Any] = {}
+    if num_workers > 0:
+        loader_kwargs['prefetch_factor'] = 2
+        loader_kwargs['persistent_workers'] = True
+
     test_loader = DataLoader(
         test_dataset,
         batch_size=None,
         num_workers=num_workers,
-        prefetch_factor=2,
         pin_memory=torch.cuda.is_available(),
+        **loader_kwargs,
     )
 
     all_probs = []
