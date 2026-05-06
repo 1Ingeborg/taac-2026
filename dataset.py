@@ -133,10 +133,15 @@ NUM_TIME_BUCKETS = len(BUCKET_BOUNDARIES) + 1
 
 # Absolute-time dense features derived from the current sample timestamp.
 # They are appended to user_dense_feats in this order:
-#   hour_sin, hour_cos, is_late_night
-ABS_TIME_DENSE_DIM = 3
-ABS_TIME_DENSE_FIDS = [-1001, -1002, -1003]
+#   hour_cycle_sin, hour_cycle_cos,
+#   day_cycle_sin, day_cycle_cos,
+#   week_cycle_sin, week_cycle_cos,
+#   is_late_night
+ABS_TIME_DENSE_DIM = 7
+ABS_TIME_DENSE_FIDS = [-1001, -1002, -1003, -1004, -1005, -1006, -1007]
+SECONDS_PER_HOUR = 60 * 60
 SECONDS_PER_DAY = 24 * 60 * 60
+SECONDS_PER_WEEK = 7 * SECONDS_PER_DAY
 CHINA_TZ_OFFSET_SECONDS = 8 * 60 * 60
 
 
@@ -519,15 +524,23 @@ class PCVRParquetDataset(IterableDataset):
     ) -> "npt.NDArray[np.float32]":
         """Build dense features from current sample timestamps in UTC+8."""
         local_ts = timestamps + CHINA_TZ_OFFSET_SECONDS
+        second_of_hour = local_ts % SECONDS_PER_HOUR
         second_of_day = local_ts % SECONDS_PER_DAY
-        hour = second_of_day // 3600
+        second_of_week = local_ts % SECONDS_PER_WEEK
+        hour = second_of_day // SECONDS_PER_HOUR
         is_late_night = ((hour >= 22) | (hour <= 2)).astype(np.float32)
 
-        hour_angle = (2.0 * np.pi * hour.astype(np.float32)) / 24.0
+        hour_angle = (2.0 * np.pi * second_of_hour.astype(np.float32)) / float(SECONDS_PER_HOUR)
+        day_angle = (2.0 * np.pi * second_of_day.astype(np.float32)) / float(SECONDS_PER_DAY)
+        week_angle = (2.0 * np.pi * second_of_week.astype(np.float32)) / float(SECONDS_PER_WEEK)
 
         return np.stack([
             np.sin(hour_angle),
             np.cos(hour_angle),
+            np.sin(day_angle),
+            np.cos(day_angle),
+            np.sin(week_angle),
+            np.cos(week_angle),
             is_late_night,
         ], axis=1).astype(np.float32)
 
