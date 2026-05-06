@@ -8,6 +8,7 @@ import os
 import glob
 import shutil
 import logging
+from contextlib import nullcontext
 from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
@@ -58,6 +59,7 @@ class PCVRHyFormerRankingTrainer:
         ns_groups_path: Optional[str] = None,
         eval_every_n_steps: int = 0,
         train_config: Optional[Dict[str, Any]] = None,
+        amp_dtype: str = 'bf16',
     ) -> None:
         self.model: nn.Module = model
         self.train_loader: DataLoader = train_loader
@@ -107,10 +109,28 @@ class PCVRHyFormerRankingTrainer:
         self.ckpt_params: Dict[str, Any] = ckpt_params or {}
         self.eval_every_n_steps: int = eval_every_n_steps
         self.train_config: Optional[Dict[str, Any]] = train_config
+        self.amp_dtype: str = amp_dtype
+        self.amp_enabled: bool = (
+            amp_dtype == 'bf16'
+            and torch.device(device).type == 'cuda'
+        )
+        if self.amp_enabled and hasattr(torch.cuda, 'is_bf16_supported'):
+            if not torch.cuda.is_bf16_supported():
+                logging.warning(
+                    "AMP bf16 requested, but this CUDA device does not report "
+                    "bf16 support; falling back to fp32.")
+                self.amp_enabled = False
 
         logging.info(f"PCVRHyFormerRankingTrainer loss_type={loss_type}, "
                      f"focal_alpha={focal_alpha}, focal_gamma={focal_gamma}, "
-                     f"reinit_sparse_after_epoch={reinit_sparse_after_epoch}")
+                     f"reinit_sparse_after_epoch={reinit_sparse_after_epoch}, "
+                     f"amp_dtype={amp_dtype}, amp_enabled={self.amp_enabled}")
+
+    def _amp_context(self):
+        """Autocast only the CUDA model forward path; optimizer state stays fp32."""
+        if not self.amp_enabled:
+            return nullcontext()
+        return torch.amp.autocast('cuda', dtype=torch.bfloat16)
 
     def _build_step_dir_name(
         self,
@@ -432,13 +452,17 @@ class PCVRHyFormerRankingTrainer:
             self.sparse_optimizer.zero_grad()
 
         model_input = self._make_model_input(device_batch)
-        logits = self.model(model_input)  # (B, 1)
-        logits = logits.squeeze(-1)  # (B,)
+        with self._amp_context():
+            logits = self.model(model_input)  # (B, 1)
+            logits = logits.squeeze(-1)  # (B,)
 
+        logits_for_loss = logits.float()
         if self.loss_type == 'focal':
-            loss = sigmoid_focal_loss(logits, label, alpha=self.focal_alpha, gamma=self.focal_gamma)
+            loss = sigmoid_focal_loss(
+                logits_for_loss, label,
+                alpha=self.focal_alpha, gamma=self.focal_gamma)
         else:
-            loss = F.binary_cross_entropy_with_logits(logits, label)
+            loss = F.binary_cross_entropy_with_logits(logits_for_loss, label)
         loss.backward()
         # foreach=False: avoids a PyTorch _foreach_norm CUDA kernel bug observed
         # with certain tensor shapes in this project.
@@ -511,7 +535,8 @@ class PCVRHyFormerRankingTrainer:
         label = device_batch['label']
 
         model_input = self._make_model_input(device_batch)
-        logits, _ = self.model.predict(model_input)  # (B, 1), (B, D)
-        logits = logits.squeeze(-1)  # (B,)
+        with self._amp_context():
+            logits, _ = self.model.predict(model_input)  # (B, 1), (B, D)
+            logits = logits.squeeze(-1)  # (B,)
 
-        return logits, label
+        return logits.float(), label
