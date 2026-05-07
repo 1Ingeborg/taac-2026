@@ -26,7 +26,12 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
-from dataset import FeatureSchema, PCVRParquetDataset, NUM_TIME_BUCKETS
+from dataset import (
+    FeatureSchema,
+    PCVRParquetDataset,
+    NUM_TIME_FEATURES,
+    TIME_FEATURE_VOCAB_SIZES,
+)
 from model import PCVRHyFormer, ModelInput
 
 
@@ -43,10 +48,10 @@ logging.basicConfig(
 # fallback path is actually taken the built model will shape-mismatch the
 # saved state_dict.
 #
-# Special note on ``num_time_buckets``: this value is strictly determined by
-# ``dataset.BUCKET_BOUNDARIES`` and is NOT an independent hyperparameter.
-# When the feature is enabled we therefore use the constant exposed by the
-# dataset module; ``0`` means disabled.
+# Special note on time features: ``use_time_buckets`` is kept as the historical
+# on/off flag, but the model now consumes calendar timestamp features
+# (hour/day/week). The concrete embedding vocab sizes are derived from
+# ``dataset.TIME_FEATURE_VOCAB_SIZES``.
 _FALLBACK_MODEL_CFG = {
     'd_model': 64,
     'emb_dim': 64,
@@ -59,7 +64,7 @@ _FALLBACK_MODEL_CFG = {
     'seq_top_k': 50,
     'seq_causal': False,
     'action_num': 1,
-    'num_time_buckets': NUM_TIME_BUCKETS,
+    'time_feature_vocab_sizes': TIME_FEATURE_VOCAB_SIZES,
     'rank_mixer_mode': 'full',
     'use_rope': False,
     'rope_base': 10000.0,
@@ -126,27 +131,33 @@ def resolve_model_cfg(train_config: Dict[str, Any]) -> Dict[str, Any]:
     """Extract model hyperparameters from ``train_config``; missing keys fall
     back to ``_FALLBACK_MODEL_CFG``.
 
-    Special handling for ``num_time_buckets``: it is not exposed on the CLI
-    as an independent hyperparameter; the bucket count is uniquely determined
-    by the length of ``dataset.BUCKET_BOUNDARIES``. Resolution order:
+    Special handling for ``time_feature_vocab_sizes``: the CLI stores
+    ``use_time_buckets`` as a historical on/off switch, while the model now
+    expects concrete calendar feature vocab sizes. Resolution order:
 
-      1) ``train_config`` contains ``num_time_buckets`` directly (legacy ckpt)
+      1) ``train_config`` contains ``time_feature_vocab_sizes`` directly
          -> use that value;
-      2) ``train_config`` contains ``use_time_buckets`` (new-style training)
-         -> derive as ``NUM_TIME_BUCKETS`` or ``0``;
-      3) neither is present -> fall back to ``_FALLBACK_MODEL_CFG[...]``.
+      2) ``train_config`` contains ``use_time_buckets`` -> derive as
+         ``TIME_FEATURE_VOCAB_SIZES`` or ``{}``;
+      3) legacy ``num_time_buckets`` is present -> enabled when > 0;
+      4) neither is present -> fall back to ``_FALLBACK_MODEL_CFG[...]``.
     """
     cfg: Dict[str, Any] = {}
     for key in _MODEL_CFG_KEYS:
-        if key == 'num_time_buckets':
-            if 'num_time_buckets' in train_config:
-                cfg[key] = train_config['num_time_buckets']
+        if key == 'time_feature_vocab_sizes':
+            if 'time_feature_vocab_sizes' in train_config:
+                cfg[key] = train_config['time_feature_vocab_sizes']
             elif 'use_time_buckets' in train_config:
-                cfg[key] = NUM_TIME_BUCKETS if train_config['use_time_buckets'] else 0
+                cfg[key] = (
+                    TIME_FEATURE_VOCAB_SIZES if train_config['use_time_buckets'] else {})
+            elif 'num_time_buckets' in train_config:
+                cfg[key] = (
+                    TIME_FEATURE_VOCAB_SIZES
+                    if int(train_config['num_time_buckets']) > 0 else {})
             else:
                 cfg[key] = _FALLBACK_MODEL_CFG[key]
                 logging.warning(
-                    f"train_config missing both 'num_time_buckets' and 'use_time_buckets', "
+                    f"train_config missing time feature config, "
                     f"using fallback = {cfg[key]}")
             continue
 
@@ -283,14 +294,14 @@ def _batch_to_model_input(
     seq_domains = device_batch['_seq_domains']
     seq_data: Dict[str, torch.Tensor] = {}
     seq_lens: Dict[str, torch.Tensor] = {}
-    seq_time_buckets: Dict[str, torch.Tensor] = {}
+    seq_time_features: Dict[str, torch.Tensor] = {}
     for domain in seq_domains:
         seq_data[domain] = device_batch[domain]
         seq_lens[domain] = device_batch[f'{domain}_len']
         B, _, L = device_batch[domain].shape
-        seq_time_buckets[domain] = device_batch.get(
-            f'{domain}_time_bucket',
-            torch.zeros(B, L, dtype=torch.long, device=device))
+        seq_time_features[domain] = device_batch.get(
+            f'{domain}_time_features',
+            torch.zeros(B, L, NUM_TIME_FEATURES, dtype=torch.long, device=device))
 
     return ModelInput(
         user_int_feats=device_batch['user_int_feats'],
@@ -299,7 +310,7 @@ def _batch_to_model_input(
         item_dense_feats=device_batch['item_dense_feats'],
         seq_data=seq_data,
         seq_lens=seq_lens,
-        seq_time_buckets=seq_time_buckets,
+        seq_time_features=seq_time_features,
     )
 
 

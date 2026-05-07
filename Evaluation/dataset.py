@@ -106,30 +106,52 @@ class FeatureSchema:
 # out of shared memory when many DataLoader workers are active.
 torch.multiprocessing.set_sharing_strategy('file_system')
 
-# Time-delta bucket boundaries (64 edges -> 65 buckets: 0=padding, 1..64).
-BUCKET_BOUNDARIES = np.array([
-    5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60,
-    120, 180, 240, 300, 360, 420, 480, 540, 600,
-    900, 1200, 1500, 1800, 2100, 2400, 2700, 3000, 3300, 3600,
-    5400, 7200, 9000, 10800, 12600, 14400, 16200, 18000, 19800, 21600,
-    32400, 43200, 54000, 64800, 75600, 86400,
-    172800, 259200, 345600, 432000, 518400, 604800,
-    1123200, 1641600, 2160000, 2592000,
-    4320000, 6048000, 7776000,
-    11664000, 15552000,
-    31536000,
-], dtype=np.int64)
+SECONDS_PER_HOUR = 3600
+SECONDS_PER_DAY = 86400
+TIMEZONE_OFFSET_SECONDS = 8 * SECONDS_PER_HOUR
 
-# Total number of time-bucket embedding slots (= number of boundaries + 1, with
-# padding=0 included).
-#
-# This constant is uniquely determined by the length of BUCKET_BOUNDARIES; on
-# the model side, ``nn.Embedding(num_embeddings=NUM_TIME_BUCKETS)`` must match
-# this value exactly, otherwise an IndexError may be raised at runtime.
-#
-# That is why ``train.py`` / ``infer.py`` only expose the boolean flag
-# ``--use_time_buckets`` and derive the concrete bucket count from here.
-NUM_TIME_BUCKETS = len(BUCKET_BOUNDARIES) + 1
+# Sequence timestamp calendar features. Every id uses 0 as padding:
+#   hour: 1..24, local hour of day in UTC+8
+#   day:  1..7, local day of week
+#   week: 1..53, local week-of-year bucket
+TIME_FEATURE_NAMES = ('hour', 'day', 'week')
+TIME_FEATURE_VOCAB_SIZES = {
+    'hour': 25,
+    'day': 8,
+    'week': 54,
+}
+NUM_TIME_FEATURES = len(TIME_FEATURE_NAMES)
+
+
+def _calendar_time_features(
+    timestamps: "npt.NDArray[np.int64]",
+) -> "npt.NDArray[np.int64]":
+    """Convert Unix-second timestamps to padded calendar feature ids.
+
+    The returned last dimension follows ``TIME_FEATURE_NAMES``:
+    ``[hour, day_of_week, week_of_year]``. Invalid / padded timestamps
+    (``<= 0``) remain all-zero so the model's padding embeddings contribute
+    no signal.
+    """
+    features = np.zeros(timestamps.shape + (NUM_TIME_FEATURES,), dtype=np.int64)
+    valid = timestamps > 0
+    if not valid.any():
+        return features
+
+    adjusted = timestamps.astype(np.int64) + TIMEZONE_OFFSET_SECONDS
+    hour_ids = ((adjusted % SECONDS_PER_DAY) // SECONDS_PER_HOUR) + 1
+    day_ids = ((adjusted // SECONDS_PER_DAY + 4) % 7) + 1
+
+    dates = adjusted.astype('datetime64[s]').astype('datetime64[D]')
+    year_start = dates.astype('datetime64[Y]').astype('datetime64[D]')
+    day_of_year = (dates - year_start).astype(np.int64)
+    week_ids = (day_of_year // 7) + 1
+
+    features[..., 0] = hour_ids
+    features[..., 1] = day_ids
+    features[..., 2] = week_ids
+    features[~valid] = 0
+    return features
 
 
 class PCVRParquetDataset(IterableDataset):
@@ -138,7 +160,7 @@ class PCVRParquetDataset(IterableDataset):
     - int features: scalar or list (multi-hot); values <= 0 are mapped to 0 (padding).
     - dense features: ``list<float>``, variable-length padded up to ``max_dim``.
     - sequence features: ``list<int64>``, grouped by domain; includes side-info
-      columns and an optional timestamp column (used for time-bucketing).
+      columns and an optional timestamp column (used for calendar time features).
     - label: mapped from ``label_type == 2``.
     """
 
@@ -219,13 +241,14 @@ class PCVRParquetDataset(IterableDataset):
         self._buf_item_int = np.zeros((B, self.item_int_schema.total_dim), dtype=np.int64)
         self._buf_user_dense = np.zeros((B, self.user_dense_schema.total_dim), dtype=np.float32)
         self._buf_seq = {}
-        self._buf_seq_tb = {}
+        self._buf_seq_tf = {}
         self._buf_seq_lens = {}
         for domain in self.seq_domains:
             max_len = self._seq_maxlen[domain]
             n_feats = len(self.sideinfo_fids[domain])
             self._buf_seq[domain] = np.zeros((B, n_feats, max_len), dtype=np.int64)
-            self._buf_seq_tb[domain] = np.zeros((B, max_len), dtype=np.int64)
+            self._buf_seq_tf[domain] = np.zeros(
+                (B, max_len, NUM_TIME_FEATURES), dtype=np.int64)
             self._buf_seq_lens[domain] = np.zeros(B, dtype=np.int64)
 
         # ---- Pre-compute (col_idx, offset, vocab_size) plans for int columns ----
@@ -627,9 +650,9 @@ class PCVRParquetDataset(IterableDataset):
             result[domain] = torch.from_numpy(out.copy())
             result[f'{domain}_len'] = torch.from_numpy(lengths.copy())
 
-            # Time bucketing.
-            time_bucket = self._buf_seq_tb[domain][:B]
-            time_bucket[:] = 0
+            # Calendar time features.
+            time_features = self._buf_seq_tf[domain][:B]
+            time_features[:] = 0
             if ts_ci is not None:
                 ts_col = batch.column(ts_ci)
                 ts_offs = ts_col.offsets.to_numpy()
@@ -645,26 +668,9 @@ class PCVRParquetDataset(IterableDataset):
                     ul = min(rl, max_len)
                     ts_padded[i, :ul] = ts_vals[s:s + ul]
 
-                ts_expanded = timestamps.reshape(-1, 1)
-                time_diff = np.maximum(ts_expanded - ts_padded, 0)
-                # np.searchsorted returns values in [0, len(BUCKET_BOUNDARIES)].
-                # After +1 the nominal range is [1, len(BUCKET_BOUNDARIES)+1];
-                # the upper bound only appears when time_diff exceeds the
-                # largest boundary (~1 year) and would index past
-                # nn.Embedding(NUM_TIME_BUCKETS=len(BUCKET_BOUNDARIES)+1).
-                # Clip raw result to [0, len(BUCKET_BOUNDARIES)-1] so the final
-                # bucket id (after +1) stays within [1, len(BUCKET_BOUNDARIES)]
-                # and is always a valid Embedding index. Time-diffs beyond the
-                # largest boundary collapse into the last bucket.
-                raw_buckets = np.clip(
-                    np.searchsorted(BUCKET_BOUNDARIES, time_diff.ravel()),
-                    0, len(BUCKET_BOUNDARIES) - 1,
-                )
-                buckets = raw_buckets.reshape(B, max_len) + 1
-                buckets[ts_padded == 0] = 0
-                time_bucket[:] = buckets
+                time_features[:] = _calendar_time_features(ts_padded)
 
-            result[f'{domain}_time_bucket'] = torch.from_numpy(time_bucket.copy())
+            result[f'{domain}_time_features'] = torch.from_numpy(time_features.copy())
 
         return result
 

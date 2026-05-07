@@ -19,7 +19,7 @@ from typing import List, Tuple
 import torch
 
 from utils import set_seed, EarlyStopping, create_logger
-from dataset import FeatureSchema, get_pcvr_data, NUM_TIME_BUCKETS
+from dataset import FeatureSchema, get_pcvr_data, TIME_FEATURE_VOCAB_SIZES
 from model import PCVRHyFormer
 from trainer import PCVRHyFormerRankingTrainer
 
@@ -118,11 +118,10 @@ def parse_args() -> argparse.Namespace:
                         help='Classifier output dimension '
                              '(1 = single binary-classification logit; >1 = multi-label)')
     parser.add_argument('--use_time_buckets', action='store_true', default=True,
-                        help='Enable the time-bucket embedding (default on). '
-                             'The actual bucket count is uniquely determined by '
-                             'dataset.BUCKET_BOUNDARIES; this flag is a pure on/off switch.')
+                        help='Enable sequence timestamp calendar embeddings '
+                             '(hour/day/week, default on).')
     parser.add_argument('--no_time_buckets', dest='use_time_buckets', action='store_false',
-                        help='Disable the time-bucket embedding')
+                        help='Disable sequence timestamp calendar embeddings')
     parser.add_argument('--rank_mixer_mode', type=str, default='full',
                         choices=['full', 'ffn_only', 'none'],
                         help='RankMixerBlock mode: '
@@ -273,6 +272,9 @@ def main() -> None:
     item_int_feature_specs = build_feature_specs(
         pcvr_dataset.item_int_schema, pcvr_dataset.item_int_vocab_sizes)
 
+    time_feature_vocab_sizes = (
+        dict(TIME_FEATURE_VOCAB_SIZES) if args.use_time_buckets else {})
+
     model_args = {
         "user_int_feature_specs": user_int_feature_specs,
         "item_int_feature_specs": item_int_feature_specs,
@@ -292,7 +294,7 @@ def main() -> None:
         "seq_top_k": args.seq_top_k,
         "seq_causal": args.seq_causal,
         "action_num": args.action_num,
-        "num_time_buckets": NUM_TIME_BUCKETS if args.use_time_buckets else 0,
+        "time_feature_vocab_sizes": time_feature_vocab_sizes,
         "rank_mixer_mode": args.rank_mixer_mode,
         "use_rope": args.use_rope,
         "rope_base": args.rope_base,
@@ -328,6 +330,9 @@ def main() -> None:
         "hidden": args.d_model,
     }
 
+    train_config = vars(args).copy()
+    train_config["time_feature_vocab_sizes"] = time_feature_vocab_sizes
+
     trainer = PCVRHyFormerRankingTrainer(
         model=model,
         train_loader=train_loader,
@@ -349,7 +354,7 @@ def main() -> None:
         schema_path=schema_path,
         ns_groups_path=args.ns_groups_json if args.ns_groups_json and os.path.exists(args.ns_groups_json) else None,
         eval_every_n_steps=args.eval_every_n_steps,
-        train_config=vars(args),
+        train_config=train_config,
     )
 
     trainer.train()

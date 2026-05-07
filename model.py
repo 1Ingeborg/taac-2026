@@ -15,7 +15,15 @@ class ModelInput(NamedTuple):
     item_dense_feats: torch.Tensor
     seq_data: dict        # {domain: tensor [B, S, L]}
     seq_lens: dict        # {domain: tensor [B]}
-    seq_time_buckets: dict  # {domain: tensor [B, L]}
+    seq_time_features: dict  # {domain: tensor [B, L, 3]}
+
+
+TIME_FEATURE_ORDER = ('hour', 'day', 'week')
+DEFAULT_TIME_FEATURE_VOCAB_SIZES = {
+    'hour': 25,
+    'day': 8,
+    'week': 54,
+}
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1219,7 +1227,8 @@ class PCVRHyFormer(nn.Module):
         seq_top_k: int = 50,
         seq_causal: bool = False,
         action_num: int = 1,
-        num_time_buckets: int = 65,
+        num_time_buckets: Optional[int] = None,
+        time_feature_vocab_sizes: Optional[dict] = None,
         rank_mixer_mode: str = 'full',
         use_rope: bool = False,
         rope_base: float = 10000.0,
@@ -1238,7 +1247,20 @@ class PCVRHyFormer(nn.Module):
         self.num_queries = num_queries
         self.seq_domains = sorted(seq_vocab_sizes.keys())  # deterministic order
         self.num_sequences = len(self.seq_domains)
-        self.num_time_buckets = num_time_buckets
+        if time_feature_vocab_sizes is None:
+            use_time_features = num_time_buckets is None or int(num_time_buckets) > 0
+            time_feature_vocab_sizes = (
+                DEFAULT_TIME_FEATURE_VOCAB_SIZES if use_time_features else {})
+        self.time_feature_vocab_sizes = {
+            name: int(time_feature_vocab_sizes[name])
+            for name in TIME_FEATURE_ORDER
+            if int(time_feature_vocab_sizes.get(name, 0)) > 0
+        }
+        self.time_feature_names = tuple(self.time_feature_vocab_sizes.keys())
+        self.use_time_features = bool(self.time_feature_names)
+        # Kept as a compatibility flag for old train_config files that only
+        # recorded num_time_buckets / use_time_buckets.
+        self.num_time_buckets = max(self.time_feature_vocab_sizes.values(), default=0)
         self.rank_mixer_mode = rank_mixer_mode
         self.use_rope = use_rope
         self.emb_skip_threshold = emb_skip_threshold
@@ -1373,9 +1395,11 @@ class PCVRHyFormer(nn.Module):
                 nn.LayerNorm(d_model),
             )
 
-        # ================== Time Interval Bucket Embedding (optional) ==================
-        if num_time_buckets > 0:
-            self.time_embedding = nn.Embedding(num_time_buckets, d_model, padding_idx=0)
+        # ================== Calendar Time Feature Embeddings (optional) ==================
+        self.time_feature_embeddings = nn.ModuleDict()
+        for name in self.time_feature_names:
+            self.time_feature_embeddings[name] = nn.Embedding(
+                self.time_feature_vocab_sizes[name], d_model, padding_idx=0)
 
         # ================== HyFormer Components ==================
         # MultiSeqQueryGenerator
@@ -1463,9 +1487,9 @@ class PCVRHyFormer(nn.Module):
                 nn.init.xavier_normal_(emb.weight.data)
                 emb.weight.data[0, :] = 0
 
-        if self.num_time_buckets > 0:
-            nn.init.xavier_normal_(self.time_embedding.weight.data)
-            self.time_embedding.weight.data[0, :] = 0
+        for emb in self.time_feature_embeddings.values():
+            nn.init.xavier_normal_(emb.weight.data)
+            emb.weight.data[0, :] = 0
 
     def reinit_high_cardinality_params(
         self, cardinality_threshold: int = 10000
@@ -1520,9 +1544,8 @@ class PCVRHyFormer(nn.Module):
                 else:
                     skip_count += 1
 
-        # time_embedding is always preserved
-        if self.num_time_buckets > 0:
-            skip_count += 1
+        # Calendar time embeddings are always preserved.
+        skip_count += len(self.time_feature_embeddings)
 
         logging.info(f"Re-initialized {reinit_count} high-cardinality Embeddings "
                      f"(vocab>{cardinality_threshold}), kept {skip_count}")
@@ -1548,7 +1571,7 @@ class PCVRHyFormer(nn.Module):
         proj: nn.Module,
         is_id: List[bool],
         emb_index: List[int],
-        time_bucket_ids: torch.Tensor,
+        time_feature_ids: torch.Tensor,
     ) -> torch.Tensor:
         """Embeds a sequence domain by concatenating sideinfo embeddings and projecting to d_model."""
         B, S, L = seq.shape
@@ -1567,9 +1590,13 @@ class PCVRHyFormer(nn.Module):
         cat_emb = torch.cat(emb_list, dim=-1)  # (B, L, S*emb_dim)
         token_emb = F.gelu(proj(cat_emb))  # (B, L, D)
 
-        # Add time bucket embedding (all-zero ids produce zero vectors via padding_idx=0)
-        if self.num_time_buckets > 0:
-            token_emb = token_emb + self.time_embedding(time_bucket_ids)
+        # Add calendar time embeddings; all-zero ids produce zero vectors via padding_idx=0.
+        if self.use_time_features and time_feature_ids.dim() == 3:
+            for idx, name in enumerate(self.time_feature_names):
+                if idx >= time_feature_ids.shape[-1]:
+                    break
+                token_emb = token_emb + self.time_feature_embeddings[name](
+                    time_feature_ids[..., idx].long())
 
         return token_emb
 
@@ -1656,7 +1683,7 @@ class PCVRHyFormer(nn.Module):
                 inputs.seq_data[domain],
                 self._seq_embs[domain], self._seq_proj[domain],
                 self._seq_is_id[domain], self._seq_emb_index[domain],
-                inputs.seq_time_buckets[domain])
+                inputs.seq_time_features[domain])
             seq_tokens_list.append(tokens)
             mask = self._make_padding_mask(inputs.seq_lens[domain], inputs.seq_data[domain].shape[2])
             seq_masks_list.append(mask)
@@ -1698,7 +1725,7 @@ class PCVRHyFormer(nn.Module):
                 inputs.seq_data[domain],
                 self._seq_embs[domain], self._seq_proj[domain],
                 self._seq_is_id[domain], self._seq_emb_index[domain],
-                inputs.seq_time_buckets[domain])
+                inputs.seq_time_features[domain])
             seq_tokens_list.append(tokens)
             mask = self._make_padding_mask(inputs.seq_lens[domain], inputs.seq_data[domain].shape[2])
             seq_masks_list.append(mask)
