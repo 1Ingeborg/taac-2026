@@ -404,6 +404,8 @@ class PCVRHyFormerRankingTrainer:
         seq_data: Dict[str, torch.Tensor] = {}
         seq_lens: Dict[str, torch.Tensor] = {}
         seq_time_buckets: Dict[str, torch.Tensor] = {}
+        seq_gap_cycles: Dict[str, torch.Tensor] = {}
+        gap_cycle_dim = int(getattr(self.model, 'seq_gap_cycle_dim', 0))
         for domain in seq_domains:
             seq_data[domain] = device_batch[domain]
             seq_lens[domain] = device_batch[f'{domain}_len']
@@ -412,6 +414,9 @@ class PCVRHyFormerRankingTrainer:
             seq_time_buckets[domain] = device_batch.get(
                 f'{domain}_time_bucket',
                 torch.zeros(B, L, dtype=torch.long, device=self.device))
+            seq_gap_cycles[domain] = device_batch.get(
+                f'{domain}_gap_cycle',
+                torch.zeros(B, L, gap_cycle_dim, dtype=torch.float32, device=self.device))
         return ModelInput(
             user_int_feats=device_batch['user_int_feats'],
             item_int_feats=device_batch['item_int_feats'],
@@ -420,6 +425,7 @@ class PCVRHyFormerRankingTrainer:
             seq_data=seq_data,
             seq_lens=seq_lens,
             seq_time_buckets=seq_time_buckets,
+            seq_gap_cycles=seq_gap_cycles,
         )
 
     def _train_step(self, batch: Dict[str, Any]) -> float:

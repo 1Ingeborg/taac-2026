@@ -131,6 +131,23 @@ BUCKET_BOUNDARIES = np.array([
 # ``--use_time_buckets`` and derive the concrete bucket count from here.
 NUM_TIME_BUCKETS = len(BUCKET_BOUNDARIES) + 1
 
+# Absolute exposure-time dense features appended to user_dense_feats:
+#   expose_hour_sin, expose_hour_cos,
+#   expose_day_sin, expose_day_cos,
+#   expose_week_sin, expose_week_cos
+ABS_TIME_DENSE_DIM = 6
+ABS_TIME_DENSE_FIDS = [-1001, -1002, -1003, -1004, -1005, -1006]
+
+# Token-level gap-cycle features derived from timestamp - seq_ts:
+#   gap_hour_sin, gap_hour_cos,
+#   gap_day_sin, gap_day_cos,
+#   gap_week_sin, gap_week_cos
+SEQ_GAP_CYCLE_DIM = 6
+SECONDS_PER_HOUR = 60 * 60
+SECONDS_PER_DAY = 24 * SECONDS_PER_HOUR
+SECONDS_PER_WEEK = 7 * SECONDS_PER_DAY
+CHINA_TZ_OFFSET_SECONDS = 8 * SECONDS_PER_HOUR
+
 
 class PCVRParquetDataset(IterableDataset):
     """PCVR dataset that reads raw multi-column Parquet directly.
@@ -220,12 +237,14 @@ class PCVRParquetDataset(IterableDataset):
         self._buf_user_dense = np.zeros((B, self.user_dense_schema.total_dim), dtype=np.float32)
         self._buf_seq = {}
         self._buf_seq_tb = {}
+        self._buf_seq_gc = {}
         self._buf_seq_lens = {}
         for domain in self.seq_domains:
             max_len = self._seq_maxlen[domain]
             n_feats = len(self.sideinfo_fids[domain])
             self._buf_seq[domain] = np.zeros((B, n_feats, max_len), dtype=np.int64)
             self._buf_seq_tb[domain] = np.zeros((B, max_len), dtype=np.int64)
+            self._buf_seq_gc[domain] = np.zeros((B, max_len, SEQ_GAP_CYCLE_DIM), dtype=np.float32)
             self._buf_seq_lens[domain] = np.zeros(B, dtype=np.int64)
 
         # ---- Pre-compute (col_idx, offset, vocab_size) plans for int columns ----
@@ -295,6 +314,9 @@ class PCVRParquetDataset(IterableDataset):
         self.user_dense_schema: FeatureSchema = FeatureSchema()
         for fid, dim in self._user_dense_cols:
             self.user_dense_schema.add(fid, dim)
+        for fid in ABS_TIME_DENSE_FIDS:
+            self.user_dense_schema.add(fid, 1)
+        self._abs_time_dense_offset = self.user_dense_schema.total_dim - ABS_TIME_DENSE_DIM
 
         # ---- item_dense (empty) ----
         self.item_dense_schema: FeatureSchema = FeatureSchema()
@@ -502,6 +524,52 @@ class PCVRParquetDataset(IterableDataset):
 
         return padded
 
+    def _cycle_features_from_seconds(
+        self,
+        seconds: "npt.NDArray[np.int64]",
+    ) -> "npt.NDArray[np.float32]":
+        """Return hour/day/week sin-cos features for second offsets."""
+        second_of_hour = seconds % SECONDS_PER_HOUR
+        second_of_day = seconds % SECONDS_PER_DAY
+        second_of_week = seconds % SECONDS_PER_WEEK
+
+        hour_angle = (2.0 * np.pi * second_of_hour.astype(np.float32)) / float(SECONDS_PER_HOUR)
+        day_angle = (2.0 * np.pi * second_of_day.astype(np.float32)) / float(SECONDS_PER_DAY)
+        week_angle = (2.0 * np.pi * second_of_week.astype(np.float32)) / float(SECONDS_PER_WEEK)
+
+        return np.stack([
+            np.sin(hour_angle),
+            np.cos(hour_angle),
+            np.sin(day_angle),
+            np.cos(day_angle),
+            np.sin(week_angle),
+            np.cos(week_angle),
+        ], axis=-1).astype(np.float32)
+
+    def _make_abs_time_dense(
+        self,
+        timestamps: "npt.NDArray[np.int64]",
+    ) -> "npt.NDArray[np.float32]":
+        """Build exposure-time cycle features from current timestamps in UTC+8."""
+        return self._cycle_features_from_seconds(timestamps + CHINA_TZ_OFFSET_SECONDS)
+
+    def _fill_seq_gap_cycle(
+        self,
+        out: "npt.NDArray[np.float32]",
+        timestamps: "npt.NDArray[np.int64]",
+        ts_padded: "npt.NDArray[np.int64]",
+    ) -> None:
+        """Fill token-level cycle features for valid timestamp - seq_ts gaps."""
+        out[:] = 0.0
+        gaps = timestamps.reshape(-1, 1) - ts_padded
+        valid = (ts_padded > 0) & (gaps >= 0)
+        if not valid.any():
+            return
+
+        gap_feats = self._cycle_features_from_seconds(np.maximum(gaps, 0))
+        out[:] = gap_feats
+        out[~valid] = 0.0
+
     def _convert_batch(self, batch: "pa.RecordBatch") -> Dict[str, Any]:
         """Convert an Arrow RecordBatch into a training-ready dict of tensors."""
         B = batch.num_rows
@@ -569,6 +637,9 @@ class PCVRParquetDataset(IterableDataset):
             col = batch.column(ci)
             padded = self._pad_varlen_float_column(col, dim, B)
             user_dense[:, offset:offset + dim] = padded
+        user_dense[:, self._abs_time_dense_offset:self._abs_time_dense_offset + ABS_TIME_DENSE_DIM] = (
+            self._make_abs_time_dense(timestamps)
+        )
 
         result = {
             'user_int_feats': torch.from_numpy(user_int.copy()),
@@ -630,6 +701,8 @@ class PCVRParquetDataset(IterableDataset):
             # Time bucketing.
             time_bucket = self._buf_seq_tb[domain][:B]
             time_bucket[:] = 0
+            gap_cycle = self._buf_seq_gc[domain][:B]
+            gap_cycle[:] = 0.0
             if ts_ci is not None:
                 ts_col = batch.column(ts_ci)
                 ts_offs = ts_col.offsets.to_numpy()
@@ -644,6 +717,8 @@ class PCVRParquetDataset(IterableDataset):
                         continue
                     ul = min(rl, max_len)
                     ts_padded[i, :ul] = ts_vals[s:s + ul]
+
+                self._fill_seq_gap_cycle(gap_cycle, timestamps, ts_padded)
 
                 ts_expanded = timestamps.reshape(-1, 1)
                 time_diff = np.maximum(ts_expanded - ts_padded, 0)
@@ -665,6 +740,7 @@ class PCVRParquetDataset(IterableDataset):
                 time_bucket[:] = buckets
 
             result[f'{domain}_time_bucket'] = torch.from_numpy(time_bucket.copy())
+            result[f'{domain}_gap_cycle'] = torch.from_numpy(gap_cycle.copy())
 
         return result
 
