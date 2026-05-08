@@ -283,6 +283,7 @@ def main() -> None:
         "user_dense_dim": pcvr_dataset.user_dense_schema.total_dim,
         "item_dense_dim": pcvr_dataset.item_dense_schema.total_dim,
         "seq_vocab_sizes": pcvr_dataset.seq_domain_vocab_sizes,
+        "user_dense_feature_specs": pcvr_dataset.user_dense_schema.entries,
         "user_ns_groups": user_ns_groups,
         "item_ns_groups": item_ns_groups,
         "d_model": args.d_model,

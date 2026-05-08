@@ -5,7 +5,7 @@ export PYTHONPATH="${SCRIPT_DIR}:${PYTHONPATH}"
 # ---- Active config: RankMixer NS tokenizer (no ns_groups.json required) ----
 python3 -u "${SCRIPT_DIR}/train.py" \
     --ns_tokenizer_type rankmixer \
-    --user_ns_tokens 5 \
+    --user_ns_tokens 3 \
     --item_ns_tokens 2 \
     --num_queries 2 \
     --ns_groups_json "" \
@@ -15,8 +15,8 @@ python3 -u "${SCRIPT_DIR}/train.py" \
 
 # ---- Alternative config: GroupNSTokenizer driven by ns_groups.json ----
 # Uses feature grouping from ns_groups.json (7 user groups + 4 item groups).
-# With d_model=64 and num_ns=12 (7 user_int + 1 user_dense + 4 item_int),
-# only num_queries=1 satisfies d_model % T == 0 (T = num_queries*4 + num_ns).
+# With d_model=64 and num_ns=14 (7 user_int + 3 user_dense + 4 item_int),
+# num_queries=1 gives T=18, so use --rank_mixer_mode ffn_only/none or adjust d_model.
 # To switch, comment out the block above and uncomment the block below.
 #
 # python3 -u "${SCRIPT_DIR}/train.py" \

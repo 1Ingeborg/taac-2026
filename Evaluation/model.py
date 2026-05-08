@@ -1190,6 +1190,120 @@ class RankMixerNSTokenizer(nn.Module):
         return torch.cat(tokens, dim=1)  # (B, num_ns_tokens, d_model)
 
 
+class QuantileTrendEncoder(nn.Module):
+    """Encodes fid 89-91 rank vectors into one dense NS token."""
+
+    def __init__(self, d_model: int, quantile_dim: int = 10) -> None:
+        super().__init__()
+        self.quantile_dim = quantile_dim
+        input_dim = 3 * quantile_dim + 2 * quantile_dim + 3 * 3
+        self.proj = nn.Sequential(
+            nn.Linear(input_dim, d_model),
+            nn.LayerNorm(d_model),
+        )
+
+    def forward(self, rank_vecs: torch.Tensor) -> torch.Tensor:
+        """Project rank vectors.
+
+        Args:
+            rank_vecs: (B, 3, 10), ordered as fid 89, 90, 91.
+        """
+        rank_vecs = torch.nan_to_num(rank_vecs.float(), nan=0.0, posinf=0.0, neginf=0.0)
+        inter_fid_delta = rank_vecs[:, 1:, :] - rank_vecs[:, :-1, :]
+        summaries = torch.cat([
+            rank_vecs.mean(dim=-1),
+            rank_vecs.std(dim=-1, unbiased=False),
+            rank_vecs[:, :, -1] - rank_vecs[:, :, 0],
+        ], dim=-1)
+        features = torch.cat([
+            rank_vecs.flatten(start_dim=1),
+            inter_fid_delta.flatten(start_dim=1),
+            summaries,
+        ], dim=-1)
+        return self.proj(features)
+
+
+class DenseGroupProjector(nn.Module):
+    """DenseGroupProjector v7: emits three user-dense NS tokens.
+
+    Token layout:
+      1. fid 61 + fid 87 embedding vectors, L2-normalized per fid.
+      2. fid 62-66 raw count vectors, clamped and log1p transformed.
+      3. fid 89-91 rank vectors through QuantileTrendEncoder.
+    """
+
+    EMB_FIDS = (61, 87)
+    STAT_FIDS = (62, 63, 64, 65, 66)
+    QUANTILE_FIDS = (89, 90, 91)
+    STAT_MAX = 18_000_000.0
+
+    def __init__(
+        self,
+        user_dense_feature_specs: List[Tuple[int, int, int]],
+        d_model: int,
+    ) -> None:
+        super().__init__()
+        self.slices = {fid: (offset, length) for fid, offset, length in user_dense_feature_specs}
+        self.num_tokens = 3
+
+        emb_dim = sum(self.slices[fid][1] for fid in self.EMB_FIDS)
+        stat_dim = sum(self.slices[fid][1] for fid in self.STAT_FIDS)
+        quantile_lengths = [self.slices[fid][1] for fid in self.QUANTILE_FIDS]
+        if quantile_lengths != [10, 10, 10]:
+            raise ValueError(
+                f"DenseGroupProjector expects fid 89-91 lengths [10, 10, 10], "
+                f"got {quantile_lengths}"
+            )
+
+        self.emb_proj = nn.Sequential(
+            nn.Linear(emb_dim, d_model),
+            nn.LayerNorm(d_model),
+        )
+        self.stat_proj = nn.Sequential(
+            nn.Linear(stat_dim, d_model),
+            nn.LayerNorm(d_model),
+        )
+        self.quantile_encoder = QuantileTrendEncoder(d_model=d_model, quantile_dim=10)
+
+    @classmethod
+    def supports(cls, user_dense_feature_specs: Optional[List[Tuple[int, int, int]]]) -> bool:
+        if not user_dense_feature_specs:
+            return False
+        fids = {fid for fid, _, _ in user_dense_feature_specs}
+        required = set(cls.EMB_FIDS) | set(cls.STAT_FIDS) | set(cls.QUANTILE_FIDS)
+        return required.issubset(fids)
+
+    def _slice(self, dense_feats: torch.Tensor, fid: int) -> torch.Tensor:
+        offset, length = self.slices[fid]
+        return dense_feats[:, offset:offset + length]
+
+    def forward(self, dense_feats: torch.Tensor) -> torch.Tensor:
+        emb_parts = [
+            F.normalize(
+                torch.nan_to_num(self._slice(dense_feats, fid).float(), nan=0.0, posinf=0.0, neginf=0.0),
+                p=2,
+                dim=-1,
+                eps=1e-6,
+            )
+            for fid in self.EMB_FIDS
+        ]
+        emb_tok = F.silu(self.emb_proj(torch.cat(emb_parts, dim=-1)))
+
+        stat_parts = [
+            torch.nan_to_num(self._slice(dense_feats, fid).float(), nan=0.0, posinf=0.0, neginf=0.0)
+            for fid in self.STAT_FIDS
+        ]
+        stat_feats = torch.cat(stat_parts, dim=-1).clamp(min=0.0, max=self.STAT_MAX)
+        stat_tok = F.silu(self.stat_proj(torch.log1p(stat_feats)))
+
+        quantile_vecs = torch.stack([
+            self._slice(dense_feats, fid) for fid in self.QUANTILE_FIDS
+        ], dim=1)
+        quantile_tok = F.silu(self.quantile_encoder(quantile_vecs))
+
+        return torch.stack([emb_tok, stat_tok, quantile_tok], dim=1)
+
+
 class PCVRHyFormer(nn.Module):
     """PCVRHyFormer model for post-click conversion rate prediction.
 
@@ -1208,6 +1322,7 @@ class PCVRHyFormer(nn.Module):
         # NS grouping config (grouped by fid index)
         user_ns_groups: List[List[int]],
         item_ns_groups: List[List[int]],
+        user_dense_feature_specs: Optional[List[Tuple[int, int, int]]] = None,
         # Model hyperparameters
         d_model: int = 64,
         emb_dim: int = 64,
@@ -1300,11 +1415,26 @@ class PCVRHyFormer(nn.Module):
 
         # User dense feature projection (if available)
         self.has_user_dense = user_dense_dim > 0
+        self.user_dense_num_tokens = 0
         if self.has_user_dense:
-            self.user_dense_proj = nn.Sequential(
-                nn.Linear(user_dense_dim, d_model),
-                nn.LayerNorm(d_model),
-            )
+            if DenseGroupProjector.supports(user_dense_feature_specs):
+                self.user_dense_proj = DenseGroupProjector(
+                    user_dense_feature_specs=user_dense_feature_specs,
+                    d_model=d_model,
+                )
+                self.user_dense_num_tokens = self.user_dense_proj.num_tokens
+                logging.info(
+                    "Using DenseGroupProjector v7 for user dense features: "
+                    f"{self.user_dense_num_tokens} NS tokens")
+            else:
+                self.user_dense_proj = nn.Sequential(
+                    nn.Linear(user_dense_dim, d_model),
+                    nn.LayerNorm(d_model),
+                )
+                self.user_dense_num_tokens = 1
+                logging.info(
+                    "Using fallback single-token user dense projection because "
+                    "DenseGroupProjector v7 fids are not all present")
 
         # Item dense feature projection (if available)
         self.has_item_dense = item_dense_dim > 0
@@ -1315,7 +1445,7 @@ class PCVRHyFormer(nn.Module):
             )
 
         # Total NS token count
-        self.num_ns = (num_user_ns + (1 if self.has_user_dense else 0)
+        self.num_ns = (num_user_ns + self.user_dense_num_tokens
                        + num_item_ns + (1 if self.has_item_dense else 0))
 
         # ================== Check d_model % T == 0 constraint (full mode only) ==================
@@ -1592,6 +1722,12 @@ class PCVRHyFormer(nn.Module):
         idx = torch.arange(max_len, device=device).unsqueeze(0)  # (1, max_len)
         return idx >= seq_len.unsqueeze(1)  # (B, max_len)
 
+    def _project_user_dense(self, user_dense_feats: torch.Tensor) -> torch.Tensor:
+        user_dense_tok = self.user_dense_proj(user_dense_feats)
+        if user_dense_tok.dim() == 2:
+            user_dense_tok = F.silu(user_dense_tok).unsqueeze(1)
+        return user_dense_tok
+
     def _run_multi_seq_blocks(
         self,
         q_tokens_list: list,
@@ -1650,8 +1786,7 @@ class PCVRHyFormer(nn.Module):
 
         ns_parts = [user_ns]
         if self.has_user_dense:
-            user_dense_tok = F.silu(self.user_dense_proj(inputs.user_dense_feats)).unsqueeze(1)  # (B, 1, D)
-            ns_parts.append(user_dense_tok)
+            ns_parts.append(self._project_user_dense(inputs.user_dense_feats))
         ns_parts.append(item_ns)
         if self.has_item_dense:
             item_dense_tok = F.silu(self.item_dense_proj(inputs.item_dense_feats)).unsqueeze(1)  # (B, 1, D)
@@ -1694,8 +1829,7 @@ class PCVRHyFormer(nn.Module):
 
         ns_parts = [user_ns]
         if self.has_user_dense:
-            user_dense_tok = F.silu(self.user_dense_proj(inputs.user_dense_feats)).unsqueeze(1)
-            ns_parts.append(user_dense_tok)
+            ns_parts.append(self._project_user_dense(inputs.user_dense_feats))
         ns_parts.append(item_ns)
         if self.has_item_dense:
             item_dense_tok = F.silu(self.item_dense_proj(inputs.item_dense_feats)).unsqueeze(1)
