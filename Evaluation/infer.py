@@ -241,6 +241,9 @@ def build_model(
         seq_vocab_sizes=dataset.seq_domain_vocab_sizes,
         user_ns_groups=user_ns_groups,
         item_ns_groups=item_ns_groups,
+        user_int_feature_ids=dataset.user_int_schema.feature_ids,
+        item_int_feature_ids=dataset.item_int_schema.feature_ids,
+        user_dense_feature_specs=dataset.user_dense_schema.entries,
         **model_cfg,
     ).to(device)
 

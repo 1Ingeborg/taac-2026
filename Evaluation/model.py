@@ -5,7 +5,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from typing import List, NamedTuple, Tuple, Optional, Union
+from typing import Any, Dict, List, NamedTuple, Tuple, Optional, Union
 
 
 class ModelInput(NamedTuple):
@@ -17,6 +17,39 @@ class ModelInput(NamedTuple):
     seq_lens: dict        # {domain: tensor [B]}
     seq_time_buckets: dict  # {domain: tensor [B, L]}
     seq_time_cycles: dict  # {domain: tensor [B, L, C]}
+
+
+HIGH_MISSING_FEATURE_DROPOUT: Dict[str, Dict[int, float]] = {
+    # High-missing user categorical/list features from EDA. Values are dropped
+    # to the existing 0 missing/padding bucket during training only.
+    'user_int': {
+        99: 0.30,
+        100: 0.30,
+        101: 0.35,
+        102: 0.35,
+        103: 0.35,
+        109: 0.30,
+        86: 0.20,
+        96: 0.20,
+        60: 0.20,
+        94: 0.15,
+        108: 0.15,
+    },
+}
+
+
+GROUP_DROPOUT: List[Dict[str, Any]] = [
+    {
+        'name': 'item_int_83_84_85',
+        'p': 0.30,
+        'features': [('item_int', 83), ('item_int', 84), ('item_int', 85)],
+    },
+    {
+        'name': 'user_91_int_dense',
+        'p': 0.15,
+        'features': [('user_int', 91), ('user_dense', 91)],
+    },
+]
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1208,6 +1241,9 @@ class PCVRHyFormer(nn.Module):
         # NS grouping config (grouped by fid index)
         user_ns_groups: List[List[int]],
         item_ns_groups: List[List[int]],
+        user_int_feature_ids: Optional[List[int]] = None,
+        item_int_feature_ids: Optional[List[int]] = None,
+        user_dense_feature_specs: Optional[List[Tuple[int, int, int]]] = None,
         # Model hyperparameters
         d_model: int = 64,
         emb_dim: int = 64,
@@ -1231,6 +1267,8 @@ class PCVRHyFormer(nn.Module):
         ns_tokenizer_type: str = 'rankmixer',
         user_ns_tokens: int = 0,
         item_ns_tokens: int = 0,
+        high_missing_feature_dropout: Optional[Dict[str, Dict[int, float]]] = None,
+        group_dropout: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         super().__init__()
 
@@ -1247,6 +1285,30 @@ class PCVRHyFormer(nn.Module):
         self.emb_skip_threshold = emb_skip_threshold
         self.seq_id_threshold = seq_id_threshold
         self.ns_tokenizer_type = ns_tokenizer_type
+        self._feature_dropout_spans = self._build_feature_dropout_spans(
+            user_int_feature_specs=user_int_feature_specs,
+            item_int_feature_specs=item_int_feature_specs,
+            user_int_feature_ids=user_int_feature_ids,
+            item_int_feature_ids=item_int_feature_ids,
+            user_dense_feature_specs=user_dense_feature_specs,
+            dropout_cfg=(HIGH_MISSING_FEATURE_DROPOUT
+                         if high_missing_feature_dropout is None
+                         else high_missing_feature_dropout),
+        )
+        self._group_dropout_spans = self._build_group_dropout_spans(
+            user_int_feature_specs=user_int_feature_specs,
+            item_int_feature_specs=item_int_feature_specs,
+            user_int_feature_ids=user_int_feature_ids,
+            item_int_feature_ids=item_int_feature_ids,
+            user_dense_feature_specs=user_dense_feature_specs,
+            group_cfg=GROUP_DROPOUT if group_dropout is None else group_dropout,
+        )
+        if self._feature_dropout_spans or self._group_dropout_spans:
+            logging.info(
+                "High-missing feature dropout configured: %d individual spans, %d groups",
+                len(self._feature_dropout_spans),
+                len(self._group_dropout_spans),
+            )
 
         # ================== NS Tokens Construction ==================
 
@@ -1459,6 +1521,168 @@ class PCVRHyFormer(nn.Module):
                 if f > 0:
                     logging.info(f"emb_skip_threshold={emb_skip_threshold}: {name} skipped {f}/{t} features")
 
+    @staticmethod
+    def _make_span_maps(
+        user_int_feature_specs: List[Tuple[int, int, int]],
+        item_int_feature_specs: List[Tuple[int, int, int]],
+        user_int_feature_ids: Optional[List[int]],
+        item_int_feature_ids: Optional[List[int]],
+        user_dense_feature_specs: Optional[List[Tuple[int, int, int]]],
+    ) -> Dict[str, Dict[int, Tuple[int, int]]]:
+        """Build fid -> (offset, length) maps for dropout mask application."""
+        span_maps: Dict[str, Dict[int, Tuple[int, int]]] = {
+            'user_int': {},
+            'item_int': {},
+            'user_dense': {},
+        }
+        if user_int_feature_ids is not None:
+            for fid, (_, offset, length) in zip(user_int_feature_ids, user_int_feature_specs):
+                span_maps['user_int'][int(fid)] = (int(offset), int(length))
+        if item_int_feature_ids is not None:
+            for fid, (_, offset, length) in zip(item_int_feature_ids, item_int_feature_specs):
+                span_maps['item_int'][int(fid)] = (int(offset), int(length))
+        if user_dense_feature_specs is not None:
+            for fid, offset, length in user_dense_feature_specs:
+                span_maps['user_dense'][int(fid)] = (int(offset), int(length))
+        return span_maps
+
+    @classmethod
+    def _build_feature_dropout_spans(
+        cls,
+        user_int_feature_specs: List[Tuple[int, int, int]],
+        item_int_feature_specs: List[Tuple[int, int, int]],
+        user_int_feature_ids: Optional[List[int]],
+        item_int_feature_ids: Optional[List[int]],
+        user_dense_feature_specs: Optional[List[Tuple[int, int, int]]],
+        dropout_cfg: Dict[str, Dict[int, float]],
+    ) -> List[Tuple[str, int, int, float]]:
+        span_maps = cls._make_span_maps(
+            user_int_feature_specs,
+            item_int_feature_specs,
+            user_int_feature_ids,
+            item_int_feature_ids,
+            user_dense_feature_specs,
+        )
+        spans: List[Tuple[str, int, int, float]] = []
+        for kind, by_fid in dropout_cfg.items():
+            for fid, p in by_fid.items():
+                if p <= 0:
+                    continue
+                span = span_maps.get(kind, {}).get(int(fid))
+                if span is None:
+                    logging.warning(
+                        "Configured high-missing dropout feature %s:%s is absent from schema",
+                        kind, fid,
+                    )
+                    continue
+                offset, length = span
+                spans.append((kind, offset, length, float(p)))
+        return spans
+
+    @classmethod
+    def _build_group_dropout_spans(
+        cls,
+        user_int_feature_specs: List[Tuple[int, int, int]],
+        item_int_feature_specs: List[Tuple[int, int, int]],
+        user_int_feature_ids: Optional[List[int]],
+        item_int_feature_ids: Optional[List[int]],
+        user_dense_feature_specs: Optional[List[Tuple[int, int, int]]],
+        group_cfg: List[Dict[str, Any]],
+    ) -> List[Tuple[str, List[Tuple[str, int, int]], float]]:
+        span_maps = cls._make_span_maps(
+            user_int_feature_specs,
+            item_int_feature_specs,
+            user_int_feature_ids,
+            item_int_feature_ids,
+            user_dense_feature_specs,
+        )
+        groups: List[Tuple[str, List[Tuple[str, int, int]], float]] = []
+        for i, cfg in enumerate(group_cfg):
+            p = float(cfg.get('p', 0.0))
+            if p <= 0:
+                continue
+            name = str(cfg.get('name', f'group_{i}'))
+            spans: List[Tuple[str, int, int]] = []
+            for kind, fid in cfg.get('features', []):
+                span = span_maps.get(kind, {}).get(int(fid))
+                if span is None:
+                    logging.warning(
+                        "Configured group dropout feature %s:%s in %s is absent from schema",
+                        kind, fid, name,
+                    )
+                    continue
+                offset, length = span
+                spans.append((kind, offset, length))
+            if spans:
+                groups.append((name, spans, p))
+        return groups
+
+    @staticmethod
+    def _span_present(x: torch.Tensor, offset: int, length: int) -> torch.Tensor:
+        if length == 1:
+            return x[:, offset].ne(0)
+        return x[:, offset:offset + length].ne(0).any(dim=1)
+
+    def _apply_high_missing_dropout(self, inputs: ModelInput) -> ModelInput:
+        """Randomly maps configured high-missing feature values to the 0 bucket.
+
+        This is a training-only regularizer. Existing missing/padding values are
+        left unchanged, and dense features use the same zero-vector convention.
+        """
+        if not self.training or (not self._feature_dropout_spans and not self._group_dropout_spans):
+            return inputs
+
+        tensors = {
+            'user_int': inputs.user_int_feats,
+            'item_int': inputs.item_int_feats,
+            'user_dense': inputs.user_dense_feats,
+        }
+        cloned = set()
+
+        def ensure_clone(kind: str) -> torch.Tensor:
+            if kind not in cloned:
+                tensors[kind] = tensors[kind].clone()
+                cloned.add(kind)
+            return tensors[kind]
+
+        for kind, offset, length, p in self._feature_dropout_spans:
+            x = tensors[kind]
+            present = self._span_present(x, offset, length)
+            if not present.any():
+                continue
+            drop_mask = torch.rand(x.shape[0], device=x.device).lt(p) & present
+            if drop_mask.any():
+                x = ensure_clone(kind)
+                x[drop_mask, offset:offset + length] = 0
+
+        for _, spans, p in self._group_dropout_spans:
+            present_any = None
+            for kind, offset, length in spans:
+                present = self._span_present(tensors[kind], offset, length)
+                present_any = present if present_any is None else (present_any | present)
+            if present_any is None or not present_any.any():
+                continue
+            first_kind = spans[0][0]
+            drop_mask = torch.rand(tensors[first_kind].shape[0], device=tensors[first_kind].device).lt(p) & present_any
+            if not drop_mask.any():
+                continue
+            for kind, offset, length in spans:
+                x = ensure_clone(kind)
+                x[drop_mask, offset:offset + length] = 0
+
+        if not cloned:
+            return inputs
+        return ModelInput(
+            user_int_feats=tensors['user_int'],
+            item_int_feats=tensors['item_int'],
+            user_dense_feats=tensors['user_dense'],
+            item_dense_feats=inputs.item_dense_feats,
+            seq_data=inputs.seq_data,
+            seq_lens=inputs.seq_lens,
+            seq_time_buckets=inputs.seq_time_buckets,
+            seq_time_cycles=inputs.seq_time_cycles,
+        )
+
     def _init_params(self) -> None:
         """Applies Xavier initialization to all embedding weights."""
         for domain in self.seq_domains:
@@ -1644,6 +1868,8 @@ class PCVRHyFormer(nn.Module):
 
     def forward(self, inputs: ModelInput) -> torch.Tensor:
         """Runs the forward pass of the PCVRHyFormer model."""
+        inputs = self._apply_high_missing_dropout(inputs)
+
         # 1. NS tokens: grouped projection
         user_ns = self.user_ns_tokenizer(inputs.user_int_feats)   # (B, num_user_groups, D)
         item_ns = self.item_ns_tokenizer(inputs.item_int_feats)   # (B, num_item_groups, D)
