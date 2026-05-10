@@ -132,6 +132,7 @@ BUCKET_BOUNDARIES = np.array([
 NUM_TIME_BUCKETS = len(BUCKET_BOUNDARIES) + 1
 
 SEQ_TIME_CYCLE_DIM = 6
+SAMPLE_TIME_CYCLE_DIM = 6
 SECONDS_PER_HOUR = 60 * 60
 SECONDS_PER_DAY = 24 * SECONDS_PER_HOUR
 SECONDS_PER_WEEK = 7 * SECONDS_PER_DAY
@@ -228,6 +229,7 @@ class PCVRParquetDataset(IterableDataset):
         self._buf_seq_tb = {}
         self._buf_seq_tc = {}
         self._buf_seq_lens = {}
+        self._buf_sample_tc = np.zeros((B, SAMPLE_TIME_CYCLE_DIM), dtype=np.float32)
         for domain in self.seq_domains:
             max_len = self._seq_maxlen[domain]
             n_feats = len(self.sideinfo_fids[domain])
@@ -516,12 +518,28 @@ class PCVRParquetDataset(IterableDataset):
         ts_padded: "npt.NDArray[np.int64]",
     ) -> None:
         """Fill token-level hour/day/week cycle features from sequence timestamps."""
+        self._fill_time_cycle(out, ts_padded)
+
+    def _fill_sample_time_cycle(
+        self,
+        out: "npt.NDArray[np.float32]",
+        timestamps: "npt.NDArray[np.int64]",
+    ) -> None:
+        """Fill sample-level hour/day/week cycle features from impression timestamps."""
+        self._fill_time_cycle(out, timestamps)
+
+    def _fill_time_cycle(
+        self,
+        out: "npt.NDArray[np.float32]",
+        timestamps: "npt.NDArray[np.int64]",
+    ) -> None:
+        """Fill hour/day/week sine-cosine features for timestamp arrays."""
         out[:] = 0.0
-        valid = ts_padded > 0
+        valid = timestamps > 0
         if not valid.any():
             return
 
-        local_ts = ts_padded + CHINA_TZ_OFFSET_SECONDS
+        local_ts = timestamps + CHINA_TZ_OFFSET_SECONDS
         second_of_hour = local_ts % SECONDS_PER_HOUR
         second_of_day = local_ts % SECONDS_PER_DAY
         second_of_week = local_ts % SECONDS_PER_WEEK
@@ -530,12 +548,12 @@ class PCVRParquetDataset(IterableDataset):
         day_angle = (2.0 * np.pi * second_of_day.astype(np.float32)) / float(SECONDS_PER_DAY)
         week_angle = (2.0 * np.pi * second_of_week.astype(np.float32)) / float(SECONDS_PER_WEEK)
 
-        out[:, :, 0] = np.sin(hour_angle)
-        out[:, :, 1] = np.cos(hour_angle)
-        out[:, :, 2] = np.sin(day_angle)
-        out[:, :, 3] = np.cos(day_angle)
-        out[:, :, 4] = np.sin(week_angle)
-        out[:, :, 5] = np.cos(week_angle)
+        out[..., 0] = np.sin(hour_angle)
+        out[..., 1] = np.cos(hour_angle)
+        out[..., 2] = np.sin(day_angle)
+        out[..., 3] = np.cos(day_angle)
+        out[..., 4] = np.sin(week_angle)
+        out[..., 5] = np.cos(week_angle)
         out[~valid] = 0.0
 
     def _convert_batch(self, batch: "pa.RecordBatch") -> Dict[str, Any]:
@@ -616,6 +634,9 @@ class PCVRParquetDataset(IterableDataset):
             'user_id': user_ids,
             '_seq_domains': self.seq_domains,
         }
+        sample_time_cycle = self._buf_sample_tc[:B]
+        self._fill_sample_time_cycle(sample_time_cycle, timestamps)
+        result['sample_time_cycle'] = torch.from_numpy(sample_time_cycle.copy())
 
         # ---- Sequence features: fused padding directly into the 3D buffer ----
         for domain in self.seq_domains:

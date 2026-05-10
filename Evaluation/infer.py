@@ -26,7 +26,13 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
-from dataset import FeatureSchema, PCVRParquetDataset, NUM_TIME_BUCKETS, SEQ_TIME_CYCLE_DIM
+from dataset import (
+    FeatureSchema,
+    PCVRParquetDataset,
+    NUM_TIME_BUCKETS,
+    SEQ_TIME_CYCLE_DIM,
+    SAMPLE_TIME_CYCLE_DIM,
+)
 from model import PCVRHyFormer, ModelInput
 
 
@@ -61,6 +67,7 @@ _FALLBACK_MODEL_CFG = {
     'action_num': 1,
     'num_time_buckets': NUM_TIME_BUCKETS,
     'seq_time_cycle_dim': SEQ_TIME_CYCLE_DIM,
+    'sample_time_cycle_dim': 0,
     'rank_mixer_mode': 'full',
     'use_rope': False,
     'rope_base': 10000.0,
@@ -160,6 +167,17 @@ def resolve_model_cfg(train_config: Dict[str, Any]) -> Dict[str, Any]:
                 logging.warning(
                     f"train_config missing both 'seq_time_cycle_dim' and 'use_seq_time_cycles', "
                     f"using fallback = {cfg[key]}")
+            continue
+        if key == 'sample_time_cycle_dim':
+            if 'sample_time_cycle_dim' in train_config:
+                cfg[key] = train_config['sample_time_cycle_dim']
+            elif 'use_sample_time_cycles' in train_config:
+                cfg[key] = SAMPLE_TIME_CYCLE_DIM if train_config['use_sample_time_cycles'] else 0
+            else:
+                cfg[key] = _FALLBACK_MODEL_CFG[key]
+                logging.warning(
+                    f"train_config missing both 'sample_time_cycle_dim' and "
+                    f"'use_sample_time_cycles', using fallback = {cfg[key]}")
             continue
 
         if key in train_config:
@@ -320,6 +338,15 @@ def _batch_to_model_input(
         seq_lens=seq_lens,
         seq_time_buckets=seq_time_buckets,
         seq_time_cycles=seq_time_cycles,
+        sample_time_cycles=device_batch.get(
+            'sample_time_cycle',
+            torch.zeros(
+                device_batch['user_int_feats'].shape[0],
+                0,
+                dtype=torch.float32,
+                device=device,
+            ),
+        ),
     )
 
 
