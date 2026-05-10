@@ -19,7 +19,13 @@ from typing import List, Tuple
 import torch
 
 from utils import set_seed, EarlyStopping, create_logger
-from dataset import FeatureSchema, get_pcvr_data, NUM_TIME_BUCKETS, SEQ_TIME_CYCLE_DIM
+from dataset import (
+    FeatureSchema,
+    get_pcvr_data,
+    NUM_TIME_BUCKETS,
+    SEQ_TIME_CYCLE_DIM,
+    SAMPLE_TIME_CYCLE_DIM,
+)
 from model import PCVRHyFormer
 from trainer import PCVRHyFormerRankingTrainer
 
@@ -75,7 +81,7 @@ def parse_args() -> argparse.Namespace:
                         help='Shuffle buffer size, in units of batches. '
                              'Lower values reduce memory usage.')
     parser.add_argument('--train_ratio', type=float, default=1.0,
-                        help='Fraction of training Row Groups to use (takes the first N%)')
+                        help='Fraction of training Row Groups to use (takes the first N%%)')
     parser.add_argument('--valid_ratio', type=float, default=0.1,
                         help='Fraction of all Row Groups used for validation (takes the tail)')
     parser.add_argument('--eval_every_n_steps', type=int, default=0,
@@ -127,6 +133,10 @@ def parse_args() -> argparse.Namespace:
                         help='Enable token-level hour/day/week cycle features for sequence timestamps')
     parser.add_argument('--no_seq_time_cycles', dest='use_seq_time_cycles', action='store_false',
                         help='Disable token-level sequence time cycle features')
+    parser.add_argument('--use_sample_time_cycles', action='store_true', default=True,
+                        help='Enable sample-level hour/day/week cycle features for impression timestamps')
+    parser.add_argument('--no_sample_time_cycles', dest='use_sample_time_cycles', action='store_false',
+                        help='Disable sample-level impression time cycle features')
     parser.add_argument('--rank_mixer_mode', type=str, default='full',
                         choices=['full', 'ffn_only', 'none'],
                         help='RankMixerBlock mode: '
@@ -301,6 +311,7 @@ def main() -> None:
         "action_num": args.action_num,
         "num_time_buckets": NUM_TIME_BUCKETS if args.use_time_buckets else 0,
         "seq_time_cycle_dim": SEQ_TIME_CYCLE_DIM if args.use_seq_time_cycles else 0,
+        "sample_time_cycle_dim": SAMPLE_TIME_CYCLE_DIM if args.use_sample_time_cycles else 0,
         "rank_mixer_mode": args.rank_mixer_mode,
         "use_rope": args.use_rope,
         "rope_base": args.rope_base,

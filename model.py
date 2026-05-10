@@ -17,6 +17,7 @@ class ModelInput(NamedTuple):
     seq_lens: dict        # {domain: tensor [B]}
     seq_time_buckets: dict  # {domain: tensor [B, L]}
     seq_time_cycles: dict  # {domain: tensor [B, L, C]}
+    sample_time_cycles: torch.Tensor  # tensor [B, C]
 
 
 HIGH_MISSING_FEATURE_DROPOUT: Dict[str, Dict[int, float]] = {
@@ -1258,6 +1259,7 @@ class PCVRHyFormer(nn.Module):
         action_num: int = 1,
         num_time_buckets: int = 65,
         seq_time_cycle_dim: int = 6,
+        sample_time_cycle_dim: int = 6,
         rank_mixer_mode: str = 'full',
         use_rope: bool = False,
         rope_base: float = 10000.0,
@@ -1280,6 +1282,7 @@ class PCVRHyFormer(nn.Module):
         self.num_sequences = len(self.seq_domains)
         self.num_time_buckets = num_time_buckets
         self.seq_time_cycle_dim = seq_time_cycle_dim
+        self.sample_time_cycle_dim = sample_time_cycle_dim
         self.rank_mixer_mode = rank_mixer_mode
         self.use_rope = use_rope
         self.emb_skip_threshold = emb_skip_threshold
@@ -1444,6 +1447,11 @@ class PCVRHyFormer(nn.Module):
         if seq_time_cycle_dim > 0:
             self.seq_time_cycle_proj = nn.Sequential(
                 nn.Linear(seq_time_cycle_dim, d_model, bias=False),
+                nn.LayerNorm(d_model),
+            )
+        if sample_time_cycle_dim > 0:
+            self.sample_time_cycle_proj = nn.Sequential(
+                nn.Linear(sample_time_cycle_dim, d_model, bias=False),
                 nn.LayerNorm(d_model),
             )
 
@@ -1681,6 +1689,7 @@ class PCVRHyFormer(nn.Module):
             seq_lens=inputs.seq_lens,
             seq_time_buckets=inputs.seq_time_buckets,
             seq_time_cycles=inputs.seq_time_cycles,
+            sample_time_cycles=inputs.sample_time_cycles,
         )
 
     def _init_params(self) -> None:
@@ -1808,6 +1817,13 @@ class PCVRHyFormer(nn.Module):
 
         return token_emb
 
+    def _add_sample_time_to_ns(self, ns_tokens: torch.Tensor, sample_time_cycles: torch.Tensor) -> torch.Tensor:
+        """Inject sample-level impression time into non-sequence tokens."""
+        if self.sample_time_cycle_dim <= 0:
+            return ns_tokens
+        time_bias = F.silu(self.sample_time_cycle_proj(sample_time_cycles.float())).unsqueeze(1)
+        return ns_tokens + time_bias
+
     def _make_padding_mask(
         self, seq_len: torch.Tensor, max_len: int
     ) -> torch.Tensor:
@@ -1884,6 +1900,7 @@ class PCVRHyFormer(nn.Module):
             ns_parts.append(item_dense_tok)
 
         ns_tokens = torch.cat(ns_parts, dim=1)  # (B, num_ns, D)
+        ns_tokens = self._add_sample_time_to_ns(ns_tokens, inputs.sample_time_cycles)
 
         # 2. Embed each sequence domain (dynamic)
         seq_tokens_list = []
@@ -1928,6 +1945,7 @@ class PCVRHyFormer(nn.Module):
             ns_parts.append(item_dense_tok)
 
         ns_tokens = torch.cat(ns_parts, dim=1)
+        ns_tokens = self._add_sample_time_to_ns(ns_tokens, inputs.sample_time_cycles)
 
         seq_tokens_list = []
         seq_masks_list = []

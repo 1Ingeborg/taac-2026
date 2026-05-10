@@ -67,7 +67,7 @@ _FALLBACK_MODEL_CFG = {
     'action_num': 1,
     'num_time_buckets': NUM_TIME_BUCKETS,
     'seq_time_cycle_dim': SEQ_TIME_CYCLE_DIM,
-    'sample_time_cycle_dim': 0,
+    'sample_time_cycle_dim': SAMPLE_TIME_CYCLE_DIM,
     'rank_mixer_mode': 'full',
     'use_rope': False,
     'rope_base': 10000.0,

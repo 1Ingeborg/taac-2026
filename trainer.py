@@ -425,6 +425,15 @@ class PCVRHyFormerRankingTrainer:
             seq_lens=seq_lens,
             seq_time_buckets=seq_time_buckets,
             seq_time_cycles=seq_time_cycles,
+            sample_time_cycles=device_batch.get(
+                'sample_time_cycle',
+                torch.zeros(
+                    device_batch['user_int_feats'].shape[0],
+                    0,
+                    dtype=torch.float32,
+                    device=self.device,
+                ),
+            ),
         )
 
     def _train_step(self, batch: Dict[str, Any]) -> float:
