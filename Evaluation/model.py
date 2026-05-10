@@ -52,6 +52,30 @@ GROUP_DROPOUT: List[Dict[str, Any]] = [
 ]
 
 
+HIGH_MISSING_EMBEDDING_DROPOUT: Dict[str, Dict[int, float]] = {
+    # Lighter post-embedding regularization for high-missing fids. This is
+    # intentionally weaker than pre-token feature dropout because it erases the
+    # learned fid representation instead of routing through the missing bucket.
+    'user_int': {
+        99: 0.08,
+        100: 0.08,
+        101: 0.08,
+        102: 0.08,
+        103: 0.08,
+        109: 0.08,
+        86: 0.05,
+        91: 0.05,
+        96: 0.05,
+    },
+    'item_int': {
+        83: 0.08,
+        84: 0.08,
+        85: 0.08,
+        11: 0.05,
+    },
+}
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # Rotary Position Embedding (RoPE)
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1029,12 +1053,14 @@ class GroupNSTokenizer(nn.Module):
 
     def __init__(self, feature_specs: List[Tuple[int, int, int]],
                  groups: List[List[int]], emb_dim: int, d_model: int,
-                 emb_skip_threshold: int = 0) -> None:
+                 emb_skip_threshold: int = 0,
+                 embedding_dropout_by_idx: Optional[Dict[int, float]] = None) -> None:
         super().__init__()
         self.feature_specs = feature_specs
         self.groups = groups
         self.emb_dim = emb_dim
         self.emb_skip_threshold = emb_skip_threshold
+        self.embedding_dropout_by_idx = embedding_dropout_by_idx or {}
 
         # One embedding table per fid (None if skipped by emb_skip_threshold
         # or if vocab_size <= 0 / no vocab info).
@@ -1064,6 +1090,25 @@ class GroupNSTokenizer(nn.Module):
             )
             for group in groups
         ])
+
+    def _apply_embedding_dropout(
+        self,
+        fid_emb: torch.Tensor,
+        int_feats: torch.Tensor,
+        fid_idx: int,
+        offset: int,
+        length: int,
+    ) -> torch.Tensor:
+        p = self.embedding_dropout_by_idx.get(fid_idx, 0.0)
+        if not self.training or p <= 0.0:
+            return fid_emb
+        present = int_feats[:, offset].ne(0) if length == 1 else int_feats[:, offset:offset + length].ne(0).any(dim=1)
+        if not present.any():
+            return fid_emb
+        drop_mask = torch.rand(fid_emb.shape[0], device=fid_emb.device).lt(p) & present
+        if not drop_mask.any():
+            return fid_emb
+        return fid_emb.masked_fill(drop_mask.unsqueeze(-1), 0.0)
 
     def forward(self, int_feats: torch.Tensor) -> torch.Tensor:
         """Embeds and projects grouped discrete features into NS tokens.
@@ -1095,6 +1140,8 @@ class GroupNSTokenizer(nn.Module):
                         mask = (vals != 0).float().unsqueeze(-1)  # (B, length, 1)
                         count = mask.sum(dim=1).clamp(min=1)  # (B, 1)
                         fid_emb = (emb_all * mask).sum(dim=1) / count  # (B, emb_dim)
+                    fid_emb = self._apply_embedding_dropout(
+                        fid_emb, int_feats, fid_idx, offset, length)
                 fid_embs.append(fid_emb)
             cat_emb = torch.cat(fid_embs, dim=-1)  # (B, num_fids*emb_dim)
             tokens.append(F.silu(proj(cat_emb)).unsqueeze(1))  # (B, 1, D)
@@ -1117,6 +1164,7 @@ class RankMixerNSTokenizer(nn.Module):
         d_model: int,
         num_ns_tokens: int,
         emb_skip_threshold: int = 0,
+        embedding_dropout_by_idx: Optional[Dict[int, float]] = None,
     ) -> None:
         """Initializes RankMixerNSTokenizer.
 
@@ -1134,6 +1182,7 @@ class RankMixerNSTokenizer(nn.Module):
         self.emb_dim = emb_dim
         self.num_ns_tokens = num_ns_tokens
         self.emb_skip_threshold = emb_skip_threshold
+        self.embedding_dropout_by_idx = embedding_dropout_by_idx or {}
 
         # One embedding table per fid (None if skipped by emb_skip_threshold
         # or if vocab_size <= 0 / no vocab info).
@@ -1179,6 +1228,25 @@ class RankMixerNSTokenizer(nn.Module):
             f"num_ns_tokens={num_ns_tokens}, pad={self._pad_size}"
         )
 
+    def _apply_embedding_dropout(
+        self,
+        fid_emb: torch.Tensor,
+        int_feats: torch.Tensor,
+        fid_idx: int,
+        offset: int,
+        length: int,
+    ) -> torch.Tensor:
+        p = self.embedding_dropout_by_idx.get(fid_idx, 0.0)
+        if not self.training or p <= 0.0:
+            return fid_emb
+        present = int_feats[:, offset].ne(0) if length == 1 else int_feats[:, offset:offset + length].ne(0).any(dim=1)
+        if not present.any():
+            return fid_emb
+        drop_mask = torch.rand(fid_emb.shape[0], device=fid_emb.device).lt(p) & present
+        if not drop_mask.any():
+            return fid_emb
+        return fid_emb.masked_fill(drop_mask.unsqueeze(-1), 0.0)
+
     def forward(self, int_feats: torch.Tensor) -> torch.Tensor:
         """Embeds all features, concatenates, splits, and projects.
 
@@ -1206,6 +1274,8 @@ class RankMixerNSTokenizer(nn.Module):
                         mask = (vals != 0).float().unsqueeze(-1)
                         count = mask.sum(dim=1).clamp(min=1)
                         fid_emb = (emb_all * mask).sum(dim=1) / count
+                    fid_emb = self._apply_embedding_dropout(
+                        fid_emb, int_feats, fid_idx, offset, length)
                 all_embs.append(fid_emb)
 
         cat_emb = torch.cat(all_embs, dim=-1)  # (B, total_emb_dim)
@@ -1269,6 +1339,7 @@ class PCVRHyFormer(nn.Module):
         item_ns_tokens: int = 0,
         high_missing_feature_dropout: Optional[Dict[str, Dict[int, float]]] = None,
         group_dropout: Optional[List[Dict[str, Any]]] = None,
+        high_missing_embedding_dropout: Optional[Dict[str, Dict[int, float]]] = None,
     ) -> None:
         super().__init__()
 
@@ -1303,11 +1374,30 @@ class PCVRHyFormer(nn.Module):
             user_dense_feature_specs=user_dense_feature_specs,
             group_cfg=GROUP_DROPOUT if group_dropout is None else group_dropout,
         )
+        embedding_dropout_cfg = (HIGH_MISSING_EMBEDDING_DROPOUT
+                                 if high_missing_embedding_dropout is None
+                                 else high_missing_embedding_dropout)
+        self._user_embedding_dropout_by_idx = self._build_embedding_dropout_by_idx(
+            feature_ids=user_int_feature_ids,
+            dropout_cfg=embedding_dropout_cfg.get('user_int', {}),
+            feature_kind='user_int',
+        )
+        self._item_embedding_dropout_by_idx = self._build_embedding_dropout_by_idx(
+            feature_ids=item_int_feature_ids,
+            dropout_cfg=embedding_dropout_cfg.get('item_int', {}),
+            feature_kind='item_int',
+        )
         if self._feature_dropout_spans or self._group_dropout_spans:
             logging.info(
                 "High-missing feature dropout configured: %d individual spans, %d groups",
                 len(self._feature_dropout_spans),
                 len(self._group_dropout_spans),
+            )
+        if self._user_embedding_dropout_by_idx or self._item_embedding_dropout_by_idx:
+            logging.info(
+                "High-missing embedding dropout configured: %d user fids, %d item fids",
+                len(self._user_embedding_dropout_by_idx),
+                len(self._item_embedding_dropout_by_idx),
             )
 
         # ================== NS Tokens Construction ==================
@@ -1320,6 +1410,7 @@ class PCVRHyFormer(nn.Module):
                 emb_dim=emb_dim,
                 d_model=d_model,
                 emb_skip_threshold=emb_skip_threshold,
+                embedding_dropout_by_idx=self._user_embedding_dropout_by_idx,
             )
             num_user_ns = len(user_ns_groups)
 
@@ -1329,6 +1420,7 @@ class PCVRHyFormer(nn.Module):
                 emb_dim=emb_dim,
                 d_model=d_model,
                 emb_skip_threshold=emb_skip_threshold,
+                embedding_dropout_by_idx=self._item_embedding_dropout_by_idx,
             )
             num_item_ns = len(item_ns_groups)
         elif ns_tokenizer_type == 'rankmixer':
@@ -1345,6 +1437,7 @@ class PCVRHyFormer(nn.Module):
                 d_model=d_model,
                 num_ns_tokens=user_ns_tokens,
                 emb_skip_threshold=emb_skip_threshold,
+                embedding_dropout_by_idx=self._user_embedding_dropout_by_idx,
             )
             num_user_ns = user_ns_tokens
 
@@ -1355,6 +1448,7 @@ class PCVRHyFormer(nn.Module):
                 d_model=d_model,
                 num_ns_tokens=item_ns_tokens,
                 emb_skip_threshold=emb_skip_threshold,
+                embedding_dropout_by_idx=self._item_embedding_dropout_by_idx,
             )
             num_item_ns = item_ns_tokens
         else:
@@ -1545,6 +1639,36 @@ class PCVRHyFormer(nn.Module):
             for fid, offset, length in user_dense_feature_specs:
                 span_maps['user_dense'][int(fid)] = (int(offset), int(length))
         return span_maps
+
+    @staticmethod
+    def _build_embedding_dropout_by_idx(
+        feature_ids: Optional[List[int]],
+        dropout_cfg: Dict[int, float],
+        feature_kind: str,
+    ) -> Dict[int, float]:
+        """Convert fid-keyed embedding dropout config to tokenizer fid indices."""
+        if feature_ids is None:
+            if dropout_cfg:
+                logging.warning(
+                    "Configured %s embedding dropout but feature ids are absent",
+                    feature_kind,
+                )
+            return {}
+
+        fid_to_idx = {int(fid): idx for idx, fid in enumerate(feature_ids)}
+        by_idx: Dict[int, float] = {}
+        for fid, p in dropout_cfg.items():
+            if p <= 0:
+                continue
+            idx = fid_to_idx.get(int(fid))
+            if idx is None:
+                logging.warning(
+                    "Configured high-missing embedding dropout feature %s:%s is absent from schema",
+                    feature_kind, fid,
+                )
+                continue
+            by_idx[idx] = float(p)
+        return by_idx
 
     @classmethod
     def _build_feature_dropout_spans(
