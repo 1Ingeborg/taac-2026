@@ -1284,7 +1284,7 @@ class PCVRHyFormer(nn.Module):
         item_int_feature_ids: Optional[List[int]] = None,
         user_dense_feature_specs: Optional[List[Tuple[int, int, int]]] = None,
         # Model hyperparameters
-        d_model: int = 128,
+        d_model: int = 136,
         emb_dim: int = 64,
         num_queries: int = 1,
         num_hyformer_blocks: int = 2,
