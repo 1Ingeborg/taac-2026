@@ -61,6 +61,7 @@ _FALLBACK_MODEL_CFG = {
     'action_num': 1,
     'num_time_buckets': NUM_TIME_BUCKETS,
     'seq_time_cycle_dim': SEQ_TIME_CYCLE_DIM,
+    'timestamp_cycle_dim': SEQ_TIME_CYCLE_DIM,
     'rank_mixer_mode': 'full',
     'use_rope': False,
     'rope_base': 10000.0,
@@ -159,6 +160,23 @@ def resolve_model_cfg(train_config: Dict[str, Any]) -> Dict[str, Any]:
                 cfg[key] = _FALLBACK_MODEL_CFG[key]
                 logging.warning(
                     f"train_config missing both 'seq_time_cycle_dim' and 'use_seq_time_cycles', "
+                    f"using fallback = {cfg[key]}")
+            continue
+        if key == 'timestamp_cycle_dim':
+            if 'timestamp_cycle_dim' in train_config:
+                cfg[key] = train_config['timestamp_cycle_dim']
+            elif 'use_timestamp_cycles' in train_config:
+                cfg[key] = SEQ_TIME_CYCLE_DIM if train_config['use_timestamp_cycles'] else 0
+            elif train_config:
+                cfg[key] = 0
+                logging.warning(
+                    "train_config missing both 'timestamp_cycle_dim' and "
+                    "'use_timestamp_cycles', assuming legacy checkpoint with "
+                    "timestamp cycles disabled")
+            else:
+                cfg[key] = _FALLBACK_MODEL_CFG[key]
+                logging.warning(
+                    f"train_config missing both 'timestamp_cycle_dim' and 'use_timestamp_cycles', "
                     f"using fallback = {cfg[key]}")
             continue
 
@@ -313,6 +331,14 @@ def _batch_to_model_input(
         item_int_feats=device_batch['item_int_feats'],
         user_dense_feats=device_batch['user_dense_feats'],
         item_dense_feats=device_batch['item_dense_feats'],
+        timestamp_cycles=device_batch.get(
+            'timestamp_cycle',
+            torch.zeros(
+                device_batch['user_int_feats'].shape[0],
+                0,
+                dtype=torch.float32,
+                device=device,
+            )),
         seq_data=seq_data,
         seq_lens=seq_lens,
         seq_time_buckets=seq_time_buckets,

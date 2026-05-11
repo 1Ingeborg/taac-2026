@@ -538,12 +538,42 @@ class PCVRParquetDataset(IterableDataset):
         out[:, :, 5] = np.cos(week_angle)
         out[~valid] = 0.0
 
+    def _fill_timestamp_time_cycle(
+        self,
+        out: "npt.NDArray[np.float32]",
+        timestamps: "npt.NDArray[np.int64]",
+    ) -> None:
+        """Fill sample-level hour/day/week cycle features from row timestamps."""
+        out[:] = 0.0
+        valid = timestamps > 0
+        if not valid.any():
+            return
+
+        local_ts = timestamps + CHINA_TZ_OFFSET_SECONDS
+        second_of_hour = local_ts % SECONDS_PER_HOUR
+        second_of_day = local_ts % SECONDS_PER_DAY
+        second_of_week = local_ts % SECONDS_PER_WEEK
+
+        hour_angle = (2.0 * np.pi * second_of_hour.astype(np.float32)) / float(SECONDS_PER_HOUR)
+        day_angle = (2.0 * np.pi * second_of_day.astype(np.float32)) / float(SECONDS_PER_DAY)
+        week_angle = (2.0 * np.pi * second_of_week.astype(np.float32)) / float(SECONDS_PER_WEEK)
+
+        out[:, 0] = np.sin(hour_angle)
+        out[:, 1] = np.cos(hour_angle)
+        out[:, 2] = np.sin(day_angle)
+        out[:, 3] = np.cos(day_angle)
+        out[:, 4] = np.sin(week_angle)
+        out[:, 5] = np.cos(week_angle)
+        out[~valid] = 0.0
+
     def _convert_batch(self, batch: "pa.RecordBatch") -> Dict[str, Any]:
         """Convert an Arrow RecordBatch into a training-ready dict of tensors."""
         B = batch.num_rows
 
         # ---- meta ----
         timestamps = batch.column(self._col_idx['timestamp']).to_numpy().astype(np.int64)
+        timestamp_cycle = np.zeros((B, SEQ_TIME_CYCLE_DIM), dtype=np.float32)
+        self._fill_timestamp_time_cycle(timestamp_cycle, timestamps)
         if self.is_training:
             labels = (batch.column(self._col_idx['label_type']).fill_null(0)
                       .to_numpy(zero_copy_only=False).astype(np.int64) == 2).astype(np.int64)
@@ -613,6 +643,7 @@ class PCVRParquetDataset(IterableDataset):
             'item_dense_feats': torch.zeros(B, 0, dtype=torch.float32),
             'label': torch.from_numpy(labels),
             'timestamp': torch.from_numpy(timestamps),
+            'timestamp_cycle': torch.from_numpy(timestamp_cycle),
             'user_id': user_ids,
             '_seq_domains': self.seq_domains,
         }
