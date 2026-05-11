@@ -15,8 +15,9 @@ python3 -u "${SCRIPT_DIR}/train.py" \
 
 # ---- Alternative config: GroupNSTokenizer driven by ns_groups.json ----
 # Uses feature grouping from ns_groups.json (7 user groups + 4 item groups).
-# With d_model=64 and num_ns=12 (7 user_int + 1 user_dense + 4 item_int),
-# only num_queries=1 satisfies d_model % T == 0 (T = num_queries*4 + num_ns).
+# With the pair token enabled, d_model=68 and num_ns=13
+# (7 user_int + 1 user_dense + 1 user_int_dense_pair + 4 item_int).
+# num_queries=1 gives T = num_queries*4 + num_ns = 17, so 68 % 17 == 0.
 # To switch, comment out the block above and uncomment the block below.
 #
 # python3 -u "${SCRIPT_DIR}/train.py" \

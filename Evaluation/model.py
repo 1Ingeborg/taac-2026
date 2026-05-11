@@ -52,6 +52,9 @@ GROUP_DROPOUT: List[Dict[str, Any]] = [
 ]
 
 
+USER_INT_DENSE_PAIR_FIDS = (62, 63, 64, 65, 66)
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # Rotary Position Embedding (RoPE)
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1223,6 +1226,42 @@ class RankMixerNSTokenizer(nn.Module):
         return torch.cat(tokens, dim=1)  # (B, num_ns_tokens, d_model)
 
 
+class UserIntDensePairTokenizer(nn.Module):
+    """Builds one NS token from aligned user_int/user_dense feature pairs."""
+
+    def __init__(
+        self,
+        pair_specs: List[Tuple[int, int, int, int, int]],
+        d_model: int,
+    ) -> None:
+        super().__init__()
+        self.pair_specs = pair_specs
+        self.input_dim = sum(dense_len for _, _, _, _, dense_len in pair_specs)
+        self.proj = nn.Sequential(
+            nn.Linear(self.input_dim, d_model),
+            nn.LayerNorm(d_model),
+        )
+
+    def forward(
+        self,
+        user_int_feats: torch.Tensor,
+        user_dense_feats: torch.Tensor,
+    ) -> torch.Tensor:
+        parts = []
+        for _, int_offset, int_len, dense_offset, dense_len in self.pair_specs:
+            dense_slice = user_dense_feats[:, dense_offset:dense_offset + dense_len]
+            masked_dense = dense_slice.new_zeros(dense_slice.shape)
+            use_len = min(int_len, dense_len)
+            if use_len > 0:
+                int_vals = user_int_feats[:, int_offset:int_offset + use_len]
+                present = int_vals.ne(0).to(dense_slice.dtype)
+                masked_dense[:, :use_len] = dense_slice[:, :use_len] * present
+            parts.append(masked_dense)
+
+        pair_feats = torch.cat(parts, dim=-1)
+        return F.silu(self.proj(pair_feats)).unsqueeze(1)
+
+
 class PCVRHyFormer(nn.Module):
     """PCVRHyFormer model for post-click conversion rate prediction.
 
@@ -1245,7 +1284,7 @@ class PCVRHyFormer(nn.Module):
         item_int_feature_ids: Optional[List[int]] = None,
         user_dense_feature_specs: Optional[List[Tuple[int, int, int]]] = None,
         # Model hyperparameters
-        d_model: int = 64,
+        d_model: int = 68,
         emb_dim: int = 64,
         num_queries: int = 1,
         num_hyformer_blocks: int = 2,
@@ -1285,6 +1324,11 @@ class PCVRHyFormer(nn.Module):
         self.emb_skip_threshold = emb_skip_threshold
         self.seq_id_threshold = seq_id_threshold
         self.ns_tokenizer_type = ns_tokenizer_type
+        self._user_int_dense_pair_specs = self._build_user_int_dense_pair_specs(
+            user_int_feature_specs=user_int_feature_specs,
+            user_int_feature_ids=user_int_feature_ids,
+            user_dense_feature_specs=user_dense_feature_specs,
+        )
         self._feature_dropout_spans = self._build_feature_dropout_spans(
             user_int_feature_specs=user_int_feature_specs,
             item_int_feature_specs=item_int_feature_specs,
@@ -1368,6 +1412,17 @@ class PCVRHyFormer(nn.Module):
                 nn.LayerNorm(d_model),
             )
 
+        self.has_user_int_dense_pair = bool(self._user_int_dense_pair_specs)
+        if self.has_user_int_dense_pair:
+            self.user_int_dense_pair_tokenizer = UserIntDensePairTokenizer(
+                pair_specs=self._user_int_dense_pair_specs,
+                d_model=d_model,
+            )
+            logging.info(
+                "User int/dense pair tokenizer configured for fids: %s",
+                [fid for fid, _, _, _, _ in self._user_int_dense_pair_specs],
+            )
+
         # Item dense feature projection (if available)
         self.has_item_dense = item_dense_dim > 0
         if self.has_item_dense:
@@ -1378,6 +1433,7 @@ class PCVRHyFormer(nn.Module):
 
         # Total NS token count
         self.num_ns = (num_user_ns + (1 if self.has_user_dense else 0)
+                       + (1 if self.has_user_int_dense_pair else 0)
                        + num_item_ns + (1 if self.has_item_dense else 0))
 
         # ================== Check d_model % T == 0 constraint (full mode only) ==================
@@ -1520,6 +1576,46 @@ class PCVRHyFormer(nn.Module):
                 t = len(tokenizer._emb_index)
                 if f > 0:
                     logging.info(f"emb_skip_threshold={emb_skip_threshold}: {name} skipped {f}/{t} features")
+
+    @staticmethod
+    def _build_user_int_dense_pair_specs(
+        user_int_feature_specs: List[Tuple[int, int, int]],
+        user_int_feature_ids: Optional[List[int]],
+        user_dense_feature_specs: Optional[List[Tuple[int, int, int]]],
+    ) -> List[Tuple[int, int, int, int, int]]:
+        """Build aligned span specs for the dedicated int/dense pair token."""
+        if user_int_feature_ids is None or user_dense_feature_specs is None:
+            return []
+
+        int_spans = {
+            int(fid): (int(offset), int(length))
+            for fid, (_, offset, length) in zip(user_int_feature_ids, user_int_feature_specs)
+        }
+        dense_spans = {
+            int(fid): (int(offset), int(length))
+            for fid, offset, length in user_dense_feature_specs
+        }
+
+        pair_specs: List[Tuple[int, int, int, int, int]] = []
+        for fid in USER_INT_DENSE_PAIR_FIDS:
+            int_span = int_spans.get(fid)
+            dense_span = dense_spans.get(fid)
+            if int_span is None or dense_span is None:
+                logging.warning(
+                    "Configured user int/dense pair fid %s is absent from %s schema",
+                    fid,
+                    "user_int" if int_span is None else "user_dense",
+                )
+                continue
+            int_offset, int_len = int_span
+            dense_offset, dense_len = dense_span
+            if int_len != dense_len:
+                logging.warning(
+                    "User int/dense pair fid %s has mismatched lengths: int=%d, dense=%d",
+                    fid, int_len, dense_len,
+                )
+            pair_specs.append((fid, int_offset, int_len, dense_offset, dense_len))
+        return pair_specs
 
     @staticmethod
     def _make_span_maps(
@@ -1878,6 +1974,13 @@ class PCVRHyFormer(nn.Module):
         if self.has_user_dense:
             user_dense_tok = F.silu(self.user_dense_proj(inputs.user_dense_feats)).unsqueeze(1)  # (B, 1, D)
             ns_parts.append(user_dense_tok)
+        if self.has_user_int_dense_pair:
+            ns_parts.append(
+                self.user_int_dense_pair_tokenizer(
+                    inputs.user_int_feats,
+                    inputs.user_dense_feats,
+                )
+            )
         ns_parts.append(item_ns)
         if self.has_item_dense:
             item_dense_tok = F.silu(self.item_dense_proj(inputs.item_dense_feats)).unsqueeze(1)  # (B, 1, D)
@@ -1922,6 +2025,13 @@ class PCVRHyFormer(nn.Module):
         if self.has_user_dense:
             user_dense_tok = F.silu(self.user_dense_proj(inputs.user_dense_feats)).unsqueeze(1)
             ns_parts.append(user_dense_tok)
+        if self.has_user_int_dense_pair:
+            ns_parts.append(
+                self.user_int_dense_pair_tokenizer(
+                    inputs.user_int_feats,
+                    inputs.user_dense_feats,
+                )
+            )
         ns_parts.append(item_ns)
         if self.has_item_dense:
             item_dense_tok = F.silu(self.item_dense_proj(inputs.item_dense_feats)).unsqueeze(1)
