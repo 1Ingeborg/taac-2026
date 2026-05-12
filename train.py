@@ -124,11 +124,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--no_time_buckets', dest='use_time_buckets', action='store_false',
                         help='Disable the time-bucket embedding')
     parser.add_argument('--use_seq_time_cycles', action='store_true', default=True,
-                        help='Enable token-level hour/day/week cycle features for sequence timestamps')
+                        help='Enable token-level hour/day/month cycle features for sequence timestamps')
     parser.add_argument('--no_seq_time_cycles', dest='use_seq_time_cycles', action='store_false',
                         help='Disable token-level sequence time cycle features')
     parser.add_argument('--use_timestamp_cycles', action='store_true', default=True,
-                        help='Enable sample-level hour/day/week cycle features for row timestamps')
+                        help='Enable sample-level hour/day/month cycle features for row timestamps')
     parser.add_argument('--no_timestamp_cycles', dest='use_timestamp_cycles', action='store_false',
                         help='Disable sample-level timestamp cycle features')
     parser.add_argument('--rank_mixer_mode', type=str, default='full',

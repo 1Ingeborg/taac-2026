@@ -134,7 +134,6 @@ NUM_TIME_BUCKETS = len(BUCKET_BOUNDARIES) + 1
 SEQ_TIME_CYCLE_DIM = 6
 SECONDS_PER_HOUR = 60 * 60
 SECONDS_PER_DAY = 24 * SECONDS_PER_HOUR
-SECONDS_PER_WEEK = 7 * SECONDS_PER_DAY
 CHINA_TZ_OFFSET_SECONDS = 8 * SECONDS_PER_HOUR
 
 
@@ -515,7 +514,7 @@ class PCVRParquetDataset(IterableDataset):
         out: "npt.NDArray[np.float32]",
         ts_padded: "npt.NDArray[np.int64]",
     ) -> None:
-        """Fill token-level hour/day/week cycle features from sequence timestamps."""
+        """Fill token-level hour/day/month cycle features from sequence timestamps."""
         out[:] = 0.0
         valid = ts_padded > 0
         if not valid.any():
@@ -524,18 +523,28 @@ class PCVRParquetDataset(IterableDataset):
         local_ts = ts_padded + CHINA_TZ_OFFSET_SECONDS
         second_of_hour = local_ts % SECONDS_PER_HOUR
         second_of_day = local_ts % SECONDS_PER_DAY
-        second_of_week = local_ts % SECONDS_PER_WEEK
+        local_dt = local_ts.astype('datetime64[s]')
+        month_start = local_dt.astype('datetime64[M]').astype('datetime64[s]')
+        next_month_start = (
+            local_dt.astype('datetime64[M]') + np.timedelta64(1, 'M')
+        ).astype('datetime64[s]')
+        second_of_month = (
+            local_dt - month_start
+        ).astype('timedelta64[s]').astype(np.float32)
+        seconds_per_month = (
+            next_month_start - month_start
+        ).astype('timedelta64[s]').astype(np.float32)
 
         hour_angle = (2.0 * np.pi * second_of_hour.astype(np.float32)) / float(SECONDS_PER_HOUR)
         day_angle = (2.0 * np.pi * second_of_day.astype(np.float32)) / float(SECONDS_PER_DAY)
-        week_angle = (2.0 * np.pi * second_of_week.astype(np.float32)) / float(SECONDS_PER_WEEK)
+        month_angle = (2.0 * np.pi * second_of_month) / seconds_per_month
 
         out[:, :, 0] = np.sin(hour_angle)
         out[:, :, 1] = np.cos(hour_angle)
         out[:, :, 2] = np.sin(day_angle)
         out[:, :, 3] = np.cos(day_angle)
-        out[:, :, 4] = np.sin(week_angle)
-        out[:, :, 5] = np.cos(week_angle)
+        out[:, :, 4] = np.sin(month_angle)
+        out[:, :, 5] = np.cos(month_angle)
         out[~valid] = 0.0
 
     def _fill_timestamp_time_cycle(
@@ -543,7 +552,7 @@ class PCVRParquetDataset(IterableDataset):
         out: "npt.NDArray[np.float32]",
         timestamps: "npt.NDArray[np.int64]",
     ) -> None:
-        """Fill sample-level hour/day/week cycle features from row timestamps."""
+        """Fill sample-level hour/day/month cycle features from row timestamps."""
         out[:] = 0.0
         valid = timestamps > 0
         if not valid.any():
@@ -552,18 +561,28 @@ class PCVRParquetDataset(IterableDataset):
         local_ts = timestamps + CHINA_TZ_OFFSET_SECONDS
         second_of_hour = local_ts % SECONDS_PER_HOUR
         second_of_day = local_ts % SECONDS_PER_DAY
-        second_of_week = local_ts % SECONDS_PER_WEEK
+        local_dt = local_ts.astype('datetime64[s]')
+        month_start = local_dt.astype('datetime64[M]').astype('datetime64[s]')
+        next_month_start = (
+            local_dt.astype('datetime64[M]') + np.timedelta64(1, 'M')
+        ).astype('datetime64[s]')
+        second_of_month = (
+            local_dt - month_start
+        ).astype('timedelta64[s]').astype(np.float32)
+        seconds_per_month = (
+            next_month_start - month_start
+        ).astype('timedelta64[s]').astype(np.float32)
 
         hour_angle = (2.0 * np.pi * second_of_hour.astype(np.float32)) / float(SECONDS_PER_HOUR)
         day_angle = (2.0 * np.pi * second_of_day.astype(np.float32)) / float(SECONDS_PER_DAY)
-        week_angle = (2.0 * np.pi * second_of_week.astype(np.float32)) / float(SECONDS_PER_WEEK)
+        month_angle = (2.0 * np.pi * second_of_month) / seconds_per_month
 
         out[:, 0] = np.sin(hour_angle)
         out[:, 1] = np.cos(hour_angle)
         out[:, 2] = np.sin(day_angle)
         out[:, 3] = np.cos(day_angle)
-        out[:, 4] = np.sin(week_angle)
-        out[:, 5] = np.cos(week_angle)
+        out[:, 4] = np.sin(month_angle)
+        out[:, 5] = np.cos(month_angle)
         out[~valid] = 0.0
 
     def _convert_batch(self, batch: "pa.RecordBatch") -> Dict[str, Any]:
