@@ -26,7 +26,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
-from dataset import FeatureSchema, PCVRParquetDataset, NUM_TIME_BUCKETS
+from dataset import FeatureSchema, PCVRParquetDataset, NUM_TIME_BUCKETS, TIMESTAMP_CYCLE_DIM
 from model import PCVRHyFormer, ModelInput
 
 
@@ -60,6 +60,7 @@ _FALLBACK_MODEL_CFG = {
     'seq_causal': False,
     'action_num': 1,
     'num_time_buckets': NUM_TIME_BUCKETS,
+    'timestamp_cycle_dim': 0,
     'rank_mixer_mode': 'full',
     'use_rope': False,
     'rope_base': 10000.0,
@@ -147,6 +148,17 @@ def resolve_model_cfg(train_config: Dict[str, Any]) -> Dict[str, Any]:
                 cfg[key] = _FALLBACK_MODEL_CFG[key]
                 logging.warning(
                     f"train_config missing both 'num_time_buckets' and 'use_time_buckets', "
+                    f"using fallback = {cfg[key]}")
+            continue
+        if key == 'timestamp_cycle_dim':
+            if 'timestamp_cycle_dim' in train_config:
+                cfg[key] = train_config['timestamp_cycle_dim']
+            elif 'use_timestamp_cycles' in train_config:
+                cfg[key] = TIMESTAMP_CYCLE_DIM if train_config['use_timestamp_cycles'] else 0
+            else:
+                cfg[key] = _FALLBACK_MODEL_CFG[key]
+                logging.warning(
+                    f"train_config missing both 'timestamp_cycle_dim' and 'use_timestamp_cycles', "
                     f"using fallback = {cfg[key]}")
             continue
 
@@ -297,6 +309,14 @@ def _batch_to_model_input(
         item_int_feats=device_batch['item_int_feats'],
         user_dense_feats=device_batch['user_dense_feats'],
         item_dense_feats=device_batch['item_dense_feats'],
+        timestamp_cycles=device_batch.get(
+            'timestamp_cycle',
+            torch.zeros(
+                device_batch['user_int_feats'].shape[0],
+                0,
+                dtype=torch.float32,
+                device=device,
+            )),
         seq_data=seq_data,
         seq_lens=seq_lens,
         seq_time_buckets=seq_time_buckets,
@@ -385,7 +405,7 @@ def main() -> None:
         test_dataset,
         batch_size=None,
         num_workers=num_workers,
-        prefetch_factor=2,
+        prefetch_factor=2 if num_workers > 0 else None,
         pin_memory=torch.cuda.is_available(),
     )
 

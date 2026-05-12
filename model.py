@@ -13,6 +13,7 @@ class ModelInput(NamedTuple):
     item_int_feats: torch.Tensor
     user_dense_feats: torch.Tensor
     item_dense_feats: torch.Tensor
+    timestamp_cycles: torch.Tensor  # tensor [B, C]
     seq_data: dict        # {domain: tensor [B, S, L]}
     seq_lens: dict        # {domain: tensor [B]}
     seq_time_buckets: dict  # {domain: tensor [B, L]}
@@ -1220,6 +1221,7 @@ class PCVRHyFormer(nn.Module):
         seq_causal: bool = False,
         action_num: int = 1,
         num_time_buckets: int = 65,
+        timestamp_cycle_dim: int = 0,
         rank_mixer_mode: str = 'full',
         use_rope: bool = False,
         rope_base: float = 10000.0,
@@ -1239,6 +1241,7 @@ class PCVRHyFormer(nn.Module):
         self.seq_domains = sorted(seq_vocab_sizes.keys())  # deterministic order
         self.num_sequences = len(self.seq_domains)
         self.num_time_buckets = num_time_buckets
+        self.timestamp_cycle_dim = timestamp_cycle_dim
         self.rank_mixer_mode = rank_mixer_mode
         self.use_rope = use_rope
         self.emb_skip_threshold = emb_skip_threshold
@@ -1376,6 +1379,11 @@ class PCVRHyFormer(nn.Module):
         # ================== Time Interval Bucket Embedding (optional) ==================
         if num_time_buckets > 0:
             self.time_embedding = nn.Embedding(num_time_buckets, d_model, padding_idx=0)
+        if timestamp_cycle_dim > 0:
+            self.timestamp_cycle_proj = nn.Sequential(
+                nn.Linear(timestamp_cycle_dim, d_model, bias=False),
+                nn.LayerNorm(d_model),
+            )
 
         # ================== HyFormer Components ==================
         # MultiSeqQueryGenerator
@@ -1573,6 +1581,17 @@ class PCVRHyFormer(nn.Module):
 
         return token_emb
 
+    def _add_timestamp_cycle_to_ns(
+        self,
+        ns_tokens: torch.Tensor,
+        timestamp_cycle_feats: torch.Tensor,
+    ) -> torch.Tensor:
+        """Adds sample-level timestamp cycle features to every NS token."""
+        if self.timestamp_cycle_dim <= 0:
+            return ns_tokens
+        ts_emb = F.silu(self.timestamp_cycle_proj(timestamp_cycle_feats.float())).unsqueeze(1)
+        return ns_tokens + ts_emb
+
     def _make_padding_mask(
         self, seq_len: torch.Tensor, max_len: int
     ) -> torch.Tensor:
@@ -1647,6 +1666,7 @@ class PCVRHyFormer(nn.Module):
             ns_parts.append(item_dense_tok)
 
         ns_tokens = torch.cat(ns_parts, dim=1)  # (B, num_ns, D)
+        ns_tokens = self._add_timestamp_cycle_to_ns(ns_tokens, inputs.timestamp_cycles)
 
         # 2. Embed each sequence domain (dynamic)
         seq_tokens_list = []
@@ -1690,6 +1710,7 @@ class PCVRHyFormer(nn.Module):
             ns_parts.append(item_dense_tok)
 
         ns_tokens = torch.cat(ns_parts, dim=1)
+        ns_tokens = self._add_timestamp_cycle_to_ns(ns_tokens, inputs.timestamp_cycles)
 
         seq_tokens_list = []
         seq_masks_list = []
