@@ -26,7 +26,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
-from dataset import FeatureSchema, PCVRParquetDataset, NUM_TIME_BUCKETS, SEQ_TIME_CYCLE_DIM
+from dataset import FeatureSchema, PCVRParquetDataset, NUM_TIME_BUCKETS, SEQ_TIME_CYCLE_DIM, TIMESTAMP_ID_DIM
 from model import PCVRHyFormer, ModelInput
 
 
@@ -62,6 +62,7 @@ _FALLBACK_MODEL_CFG = {
     'num_time_buckets': NUM_TIME_BUCKETS,
     'seq_time_cycle_dim': SEQ_TIME_CYCLE_DIM,
     'timestamp_cycle_dim': SEQ_TIME_CYCLE_DIM,
+    'timestamp_id_dim': TIMESTAMP_ID_DIM,
     'rank_mixer_mode': 'full',
     'use_rope': False,
     'rope_base': 10000.0,
@@ -177,6 +178,23 @@ def resolve_model_cfg(train_config: Dict[str, Any]) -> Dict[str, Any]:
                 cfg[key] = _FALLBACK_MODEL_CFG[key]
                 logging.warning(
                     f"train_config missing both 'timestamp_cycle_dim' and 'use_timestamp_cycles', "
+                    f"using fallback = {cfg[key]}")
+            continue
+        if key == 'timestamp_id_dim':
+            if 'timestamp_id_dim' in train_config:
+                cfg[key] = train_config['timestamp_id_dim']
+            elif 'use_timestamp_id_embeddings' in train_config:
+                cfg[key] = TIMESTAMP_ID_DIM if train_config['use_timestamp_id_embeddings'] else 0
+            elif train_config:
+                cfg[key] = 0
+                logging.warning(
+                    "train_config missing both 'timestamp_id_dim' and "
+                    "'use_timestamp_id_embeddings', assuming legacy checkpoint with "
+                    "timestamp id embeddings disabled")
+            else:
+                cfg[key] = _FALLBACK_MODEL_CFG[key]
+                logging.warning(
+                    f"train_config missing both 'timestamp_id_dim' and 'use_timestamp_id_embeddings', "
                     f"using fallback = {cfg[key]}")
             continue
 
@@ -331,6 +349,14 @@ def _batch_to_model_input(
         item_int_feats=device_batch['item_int_feats'],
         user_dense_feats=device_batch['user_dense_feats'],
         item_dense_feats=device_batch['item_dense_feats'],
+        timestamp_ids=device_batch.get(
+            'timestamp_ids',
+            torch.zeros(
+                device_batch['user_int_feats'].shape[0],
+                0,
+                dtype=torch.long,
+                device=device,
+            )),
         timestamp_cycles=device_batch.get(
             'timestamp_cycle',
             torch.zeros(

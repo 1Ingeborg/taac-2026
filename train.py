@@ -19,7 +19,7 @@ from typing import List, Tuple
 import torch
 
 from utils import set_seed, EarlyStopping, create_logger
-from dataset import FeatureSchema, get_pcvr_data, NUM_TIME_BUCKETS, SEQ_TIME_CYCLE_DIM
+from dataset import FeatureSchema, get_pcvr_data, NUM_TIME_BUCKETS, SEQ_TIME_CYCLE_DIM, TIMESTAMP_ID_DIM
 from model import PCVRHyFormer
 from trainer import PCVRHyFormerRankingTrainer
 
@@ -131,6 +131,10 @@ def parse_args() -> argparse.Namespace:
                         help='Enable sample-level hour/day/month cycle features for row timestamps')
     parser.add_argument('--no_timestamp_cycles', dest='use_timestamp_cycles', action='store_false',
                         help='Disable sample-level timestamp cycle features')
+    parser.add_argument('--use_timestamp_id_embeddings', action='store_true', default=True,
+                        help='Enable sample-level hour/day/month categorical embeddings for row timestamps')
+    parser.add_argument('--no_timestamp_id_embeddings', dest='use_timestamp_id_embeddings', action='store_false',
+                        help='Disable sample-level timestamp categorical embeddings')
     parser.add_argument('--rank_mixer_mode', type=str, default='full',
                         choices=['full', 'ffn_only', 'none'],
                         help='RankMixerBlock mode: '
@@ -303,6 +307,7 @@ def main() -> None:
         "num_time_buckets": NUM_TIME_BUCKETS if args.use_time_buckets else 0,
         "seq_time_cycle_dim": SEQ_TIME_CYCLE_DIM if args.use_seq_time_cycles else 0,
         "timestamp_cycle_dim": SEQ_TIME_CYCLE_DIM if args.use_timestamp_cycles else 0,
+        "timestamp_id_dim": TIMESTAMP_ID_DIM if args.use_timestamp_id_embeddings else 0,
         "rank_mixer_mode": args.rank_mixer_mode,
         "use_rope": args.use_rope,
         "rope_base": args.rope_base,
