@@ -13,6 +13,7 @@ class ModelInput(NamedTuple):
     item_int_feats: torch.Tensor
     user_dense_feats: torch.Tensor
     item_dense_feats: torch.Tensor
+    timestamp_ids: torch.Tensor  # tensor [B, 3] = hour/day/month ids
     timestamp_cycles: torch.Tensor  # tensor [B, C]
     seq_data: dict        # {domain: tensor [B, S, L]}
     seq_lens: dict        # {domain: tensor [B]}
@@ -1223,7 +1224,8 @@ class PCVRHyFormer(nn.Module):
         action_num: int = 1,
         num_time_buckets: int = 65,
         seq_time_cycle_dim: int = 6,
-        timestamp_cycle_dim: int = 6,
+        timestamp_cycle_dim: int = 0,
+        timestamp_id_dim: int = 3,
         rank_mixer_mode: str = 'full',
         use_rope: bool = False,
         rope_base: float = 10000.0,
@@ -1245,6 +1247,7 @@ class PCVRHyFormer(nn.Module):
         self.num_time_buckets = num_time_buckets
         self.seq_time_cycle_dim = seq_time_cycle_dim
         self.timestamp_cycle_dim = timestamp_cycle_dim
+        self.timestamp_id_dim = timestamp_id_dim
         self.rank_mixer_mode = rank_mixer_mode
         self.use_rope = use_rope
         self.emb_skip_threshold = emb_skip_threshold
@@ -1394,8 +1397,14 @@ class PCVRHyFormer(nn.Module):
                 nn.Linear(d_model, d_model),
                 nn.LayerNorm(d_model),
             )
-            self.timestamp_cycle_gate = nn.Linear(timestamp_cycle_dim, d_model)
-            nn.init.constant_(self.timestamp_cycle_gate.bias, -2.0)
+        if timestamp_id_dim > 0:
+            self.timestamp_hour_embedding = nn.Embedding(25, d_model, padding_idx=0)
+            self.timestamp_day_embedding = nn.Embedding(32, d_model, padding_idx=0)
+            self.timestamp_month_embedding = nn.Embedding(13, d_model, padding_idx=0)
+            self.timestamp_id_norm = nn.LayerNorm(d_model)
+        if timestamp_cycle_dim > 0 or timestamp_id_dim > 0:
+            self.timestamp_fusion_gate = nn.Linear(d_model, d_model)
+            nn.init.constant_(self.timestamp_fusion_gate.bias, -2.0)
 
         # ================== HyFormer Components ==================
         # MultiSeqQueryGenerator
@@ -1599,14 +1608,26 @@ class PCVRHyFormer(nn.Module):
     def _add_timestamp_cycle_to_ns(
         self,
         ns_tokens: torch.Tensor,
+        timestamp_ids: torch.Tensor,
         timestamp_cycle_feats: torch.Tensor,
     ) -> torch.Tensor:
         """Adds sample-level timestamp cycle features to every NS token."""
-        if self.timestamp_cycle_dim <= 0:
+        if self.timestamp_cycle_dim <= 0 and self.timestamp_id_dim <= 0:
             return ns_tokens
-        time_feats = timestamp_cycle_feats.float()
-        ts_emb = self.timestamp_cycle_mlp(time_feats).unsqueeze(1)
-        gate = torch.sigmoid(self.timestamp_cycle_gate(time_feats)).unsqueeze(1)
+        time_parts = []
+        if self.timestamp_id_dim > 0:
+            ids = timestamp_ids.long()
+            id_emb = (
+                self.timestamp_hour_embedding(ids[:, 0])
+                + self.timestamp_day_embedding(ids[:, 1])
+                + self.timestamp_month_embedding(ids[:, 2])
+            )
+            time_parts.append(self.timestamp_id_norm(id_emb))
+        if self.timestamp_cycle_dim > 0:
+            time_parts.append(self.timestamp_cycle_mlp(timestamp_cycle_feats.float()))
+        time_emb = torch.stack(time_parts, dim=0).sum(dim=0)
+        gate = torch.sigmoid(self.timestamp_fusion_gate(time_emb)).unsqueeze(1)
+        ts_emb = time_emb.unsqueeze(1)
         return ns_tokens + gate * ts_emb
 
     def _make_padding_mask(
@@ -1683,7 +1704,8 @@ class PCVRHyFormer(nn.Module):
             ns_parts.append(item_dense_tok)
 
         ns_tokens = torch.cat(ns_parts, dim=1)  # (B, num_ns, D)
-        ns_tokens = self._add_timestamp_cycle_to_ns(ns_tokens, inputs.timestamp_cycles)
+        ns_tokens = self._add_timestamp_cycle_to_ns(
+            ns_tokens, inputs.timestamp_ids, inputs.timestamp_cycles)
 
         # 2. Embed each sequence domain (dynamic)
         seq_tokens_list = []
@@ -1728,7 +1750,8 @@ class PCVRHyFormer(nn.Module):
             ns_parts.append(item_dense_tok)
 
         ns_tokens = torch.cat(ns_parts, dim=1)
-        ns_tokens = self._add_timestamp_cycle_to_ns(ns_tokens, inputs.timestamp_cycles)
+        ns_tokens = self._add_timestamp_cycle_to_ns(
+            ns_tokens, inputs.timestamp_ids, inputs.timestamp_cycles)
 
         seq_tokens_list = []
         seq_masks_list = []

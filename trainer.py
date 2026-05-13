@@ -421,6 +421,14 @@ class PCVRHyFormerRankingTrainer:
             item_int_feats=device_batch['item_int_feats'],
             user_dense_feats=device_batch['user_dense_feats'],
             item_dense_feats=device_batch['item_dense_feats'],
+            timestamp_ids=device_batch.get(
+                'timestamp_ids',
+                torch.zeros(
+                    device_batch['user_int_feats'].shape[0],
+                    0,
+                    dtype=torch.long,
+                    device=self.device,
+                )),
             timestamp_cycles=device_batch.get(
                 'timestamp_cycle',
                 torch.zeros(
