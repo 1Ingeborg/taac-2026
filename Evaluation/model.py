@@ -1388,10 +1388,14 @@ class PCVRHyFormer(nn.Module):
                 nn.LayerNorm(d_model),
             )
         if timestamp_cycle_dim > 0:
-            self.timestamp_cycle_proj = nn.Sequential(
-                nn.Linear(timestamp_cycle_dim, d_model, bias=False),
+            self.timestamp_cycle_mlp = nn.Sequential(
+                nn.Linear(timestamp_cycle_dim, d_model),
+                nn.SiLU(),
+                nn.Linear(d_model, d_model),
                 nn.LayerNorm(d_model),
             )
+            self.timestamp_cycle_gate = nn.Linear(timestamp_cycle_dim, d_model)
+            nn.init.constant_(self.timestamp_cycle_gate.bias, -2.0)
 
         # ================== HyFormer Components ==================
         # MultiSeqQueryGenerator
@@ -1600,8 +1604,10 @@ class PCVRHyFormer(nn.Module):
         """Adds sample-level timestamp cycle features to every NS token."""
         if self.timestamp_cycle_dim <= 0:
             return ns_tokens
-        ts_emb = F.silu(self.timestamp_cycle_proj(timestamp_cycle_feats.float())).unsqueeze(1)
-        return ns_tokens + ts_emb
+        time_feats = timestamp_cycle_feats.float()
+        ts_emb = self.timestamp_cycle_mlp(time_feats).unsqueeze(1)
+        gate = torch.sigmoid(self.timestamp_cycle_gate(time_feats)).unsqueeze(1)
+        return ns_tokens + gate * ts_emb
 
     def _make_padding_mask(
         self, seq_len: torch.Tensor, max_len: int
