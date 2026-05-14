@@ -142,8 +142,8 @@ class PCVRParquetDataset(IterableDataset):
     """PCVR dataset that reads raw multi-column Parquet directly.
 
     - int features: scalar or list (multi-hot); 0 is reserved for padding,
-      out-of-vocab positive ids are mapped to 1, and valid positive ids are
-      shifted by +1.
+      valid positive ids are kept unchanged, and out-of-vocab positive ids
+      are mapped to the feature's last embedding slot.
     - dense features: ``list<float>``, variable-length padded up to ``max_dim``.
     - sequence features: ``list<int64>``, grouped by domain; includes side-info
       columns and an optional timestamp column (used for time-bucketing).
@@ -438,25 +438,22 @@ class PCVRParquetDataset(IterableDataset):
 
         Encoding layout:
           - 0: padding / missing / non-positive ids
-          - 1: shared anomaly bucket for positive ids outside schema vocab
-          - 2..vocab_size: valid raw ids 1..vocab_size-1 shifted by +1
+          - 1..vocab_size-1: valid raw ids kept unchanged
+          - vocab_size: shared anomaly bucket for positive ids outside schema vocab
 
         ``nn.Embedding(vocab_size + 1, ..., padding_idx=0)`` already has slots
         ``0..vocab_size``, so this preserves the model parameter shape while
-        separating anomalies from padding.
+        separating anomalies from padding without remapping normal ids.
         """
         if vocab_size <= 0:
             arr[:] = 0
             return
 
         oob_mask = arr >= vocab_size
-        valid_mask = (arr > 0) & ~oob_mask
-
         self._record_oob(group, col_idx, arr, vocab_size)
 
         arr[arr <= 0] = 0
-        arr[oob_mask] = 1
-        arr[valid_mask] += 1
+        arr[oob_mask] = vocab_size
 
     def dump_oob_stats(self, path: Optional[str] = None) -> None:
         """Dump out-of-bound statistics to a file if ``path`` is provided,
@@ -666,7 +663,8 @@ class PCVRParquetDataset(IterableDataset):
         # ---- user_int: write into pre-allocated buffer ----
         # Note: null -> 0 (via fill_null), -1 -> 0; missing values are treated
         # the same as padding. Positive ids outside the schema vocab are mapped
-        # to anomaly bucket 1, while valid positive ids are shifted by +1.
+        # to the feature's final embedding slot, while valid positive ids are
+        # kept unchanged.
         # Features with vs==0 have no vocab information and are forced to 0 on
         # the dataset side so that the model's 1-slot Embedding (created for
         # vs=0) is never indexed out of range.
