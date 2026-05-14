@@ -141,7 +141,9 @@ CHINA_TZ_OFFSET_SECONDS = 8 * SECONDS_PER_HOUR
 class PCVRParquetDataset(IterableDataset):
     """PCVR dataset that reads raw multi-column Parquet directly.
 
-    - int features: scalar or list (multi-hot); values <= 0 are mapped to 0 (padding).
+    - int features: scalar or list (multi-hot); 0 is reserved for padding,
+      out-of-vocab positive ids are mapped to 1, and valid positive ids are
+      shifted by +1.
     - dense features: ``list<float>``, variable-length padded up to ``max_dim``.
     - sequence features: ``list<int64>``, grouped by domain; includes side-info
       columns and an optional timestamp column (used for time-bucketing).
@@ -173,7 +175,8 @@ class PCVRParquetDataset(IterableDataset):
             buffer_batches: shuffle buffer size in units of batches.
             row_group_range: ``(start, end)`` slice of Row Groups; ``None`` to
                 use all Row Groups.
-            clip_vocab: if True, clip out-of-bound ids to 0; if False, raise.
+            clip_vocab: if True, map out-of-bound ids to the shared anomaly
+                bucket 1; if False, raise.
             is_training: if True, derive ``label`` from ``label_type == 2``;
                 if False, return an all-zeros label column.
         """
@@ -400,9 +403,7 @@ class PCVRParquetDataset(IterableDataset):
         arr: "npt.NDArray[np.int64]",
         vocab_size: int,
     ) -> None:
-        """Record out-of-bound indices and (optionally) clip them to 0,
-        without printing to the console.
-        """
+        """Record out-of-bound positive ids without printing to the console."""
         oob_mask = arr >= vocab_size
         if not oob_mask.any():
             return
@@ -420,13 +421,42 @@ class PCVRParquetDataset(IterableDataset):
             self._oob_stats[key] = {
                 'count': n, 'max': mx, 'min_oob': mn, 'vocab': vocab_size,
             }
-        if self.clip_vocab:
-            arr[oob_mask] = 0
-        else:
+        if not self.clip_vocab:
             raise ValueError(
                 f"{group} col_idx={col_idx}: {n} values out of range "
                 f"[0, {vocab_size}), actual=[{mn}, {mx}]. "
-                f"Use clip_vocab=True to clip or fix schema.json")
+                f"Use clip_vocab=True to bucket anomalies or fix schema.json")
+
+    def _encode_vocab_ids(
+        self,
+        group: str,
+        col_idx: int,
+        arr: "npt.NDArray[np.int64]",
+        vocab_size: int,
+    ) -> None:
+        """Encode categorical ids in-place.
+
+        Encoding layout:
+          - 0: padding / missing / non-positive ids
+          - 1: shared anomaly bucket for positive ids outside schema vocab
+          - 2..vocab_size: valid raw ids 1..vocab_size-1 shifted by +1
+
+        ``nn.Embedding(vocab_size + 1, ..., padding_idx=0)`` already has slots
+        ``0..vocab_size``, so this preserves the model parameter shape while
+        separating anomalies from padding.
+        """
+        if vocab_size <= 0:
+            arr[:] = 0
+            return
+
+        oob_mask = arr >= vocab_size
+        valid_mask = (arr > 0) & ~oob_mask
+
+        self._record_oob(group, col_idx, arr, vocab_size)
+
+        arr[arr <= 0] = 0
+        arr[oob_mask] = 1
+        arr[valid_mask] += 1
 
     def dump_oob_stats(self, path: Optional[str] = None) -> None:
         """Dump out-of-bound statistics to a file if ``path`` is provided,
@@ -458,8 +488,9 @@ class PCVRParquetDataset(IterableDataset):
     ) -> Tuple["npt.NDArray[np.int64]", "npt.NDArray[np.int64]"]:
         """Pad an Arrow ``ListArray`` of ints to shape ``[B, max_len]``.
 
-        Values <= 0 are mapped to 0 (padding). Note: the raw data contains -1
-        (missing); currently treated the same way as 0 (padding).
+        Values <= 0 are mapped to 0 (padding / missing). Positive categorical
+        ids are vocab-encoded later, after the caller supplies the feature's
+        vocab size.
 
         Returns:
             A tuple ``(padded, lengths)`` where ``padded`` has shape
@@ -633,29 +664,23 @@ class PCVRParquetDataset(IterableDataset):
         user_ids = batch.column(self._col_idx['user_id']).to_pylist()
 
         # ---- user_int: write into pre-allocated buffer ----
-        # Note: null -> 0 (via fill_null), -1 -> 0 (via arr<=0); missing values
-        # are treated the same as padding. Features with vs==0 have no vocab
-        # information and are forced to 0 on the dataset side so that the
-        # model's 1-slot Embedding (created for vs=0) is never indexed out of
-        # range.
+        # Note: null -> 0 (via fill_null), -1 -> 0; missing values are treated
+        # the same as padding. Positive ids outside the schema vocab are mapped
+        # to anomaly bucket 1, while valid positive ids are shifted by +1.
+        # Features with vs==0 have no vocab information and are forced to 0 on
+        # the dataset side so that the model's 1-slot Embedding (created for
+        # vs=0) is never indexed out of range.
         user_int = self._buf_user_int[:B]
         user_int[:] = 0
         for ci, dim, offset, vs in self._user_int_plan:
             col = batch.column(ci)
             if dim == 1:
                 arr = col.fill_null(0).to_numpy(zero_copy_only=False).astype(np.int64)
-                arr[arr <= 0] = 0
-                if vs > 0:
-                    self._record_oob('user_int', ci, arr, vs)
-                else:
-                    arr[:] = 0
+                self._encode_vocab_ids('user_int', ci, arr, vs)
                 user_int[:, offset] = arr
             else:
                 padded, _ = self._pad_varlen_int_column(col, dim, B)
-                if vs > 0:
-                    self._record_oob('user_int', ci, padded, vs)
-                else:
-                    padded[:] = 0
+                self._encode_vocab_ids('user_int', ci, padded, vs)
                 user_int[:, offset:offset + dim] = padded
 
         # ---- item_int ----
@@ -665,18 +690,11 @@ class PCVRParquetDataset(IterableDataset):
             col = batch.column(ci)
             if dim == 1:
                 arr = col.fill_null(0).to_numpy(zero_copy_only=False).astype(np.int64)
-                arr[arr <= 0] = 0
-                if vs > 0:
-                    self._record_oob('item_int', ci, arr, vs)
-                else:
-                    arr[:] = 0
+                self._encode_vocab_ids('item_int', ci, arr, vs)
                 item_int[:, offset] = arr
             else:
                 padded, _ = self._pad_varlen_int_column(col, dim, B)
-                if vs > 0:
-                    self._record_oob('item_int', ci, padded, vs)
-                else:
-                    padded[:] = 0
+                self._encode_vocab_ids('item_int', ci, padded, vs)
                 item_int[:, offset:offset + dim] = padded
 
         # ---- user_dense ----
@@ -733,15 +751,12 @@ class PCVRParquetDataset(IterableDataset):
             # Values <= 0 -> 0.
             out[out <= 0] = 0
 
-            # Check out-of-bound values per feature's vocab_size.
-            # vs==0 means no vocab info; force the whole slice to 0 so that
-            # the model's 1-slot Embedding is never indexed out of range.
+            # Encode each feature by vocab_size. vs==0 means no vocab info;
+            # force the whole slice to 0 so that the model's 1-slot Embedding
+            # is never indexed out of range.
             for c, (_, _, vs, ci) in enumerate(col_data):
                 slice_c = out[:, c, :]
-                if vs > 0:
-                    self._record_oob(f'seq_{domain}', ci, slice_c, vs)
-                else:
-                    slice_c[:] = 0
+                self._encode_vocab_ids(f'seq_{domain}', ci, slice_c, vs)
 
             result[domain] = torch.from_numpy(out.copy())
             result[f'{domain}_len'] = torch.from_numpy(lengths.copy())
@@ -819,6 +834,10 @@ def get_pcvr_data(
         the model.
     """
     random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
 
     import glob as _glob
     pq_files = sorted(_glob.glob(os.path.join(data_dir, '*.parquet')))
