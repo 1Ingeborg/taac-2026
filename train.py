@@ -62,7 +62,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--patience', type=int, default=5,
                         help='Early-stopping patience '
                              '(number of validations without improvement)')
-    parser.add_argument('--seed', type=int, default=42,
+    parser.add_argument('--seed', type=int, default=3407,
                         help='Random seed')
     parser.add_argument('--device', type=str,
                         default='cuda' if torch.cuda.is_available() else 'cpu',
