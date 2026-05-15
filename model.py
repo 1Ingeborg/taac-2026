@@ -13,14 +13,12 @@ class ModelInput(NamedTuple):
     item_int_feats: torch.Tensor
     user_dense_feats: torch.Tensor
     item_dense_feats: torch.Tensor
+    timestamp_ids: torch.Tensor  # tensor [B, 3] = hour/day/month ids
+    timestamp_cycles: torch.Tensor  # tensor [B, C]
     seq_data: dict        # {domain: tensor [B, S, L]}
     seq_lens: dict        # {domain: tensor [B]}
     seq_time_buckets: dict  # {domain: tensor [B, L]}
-    seq_time_deltas: dict   # {domain: tensor [B, L]} log1p(dt/3600)
-    seq_time_gaps: dict     # {domain: tensor [B, L]} log1p(gap_minutes)
-    seq_time_hours: dict    # {domain: tensor [B, L]} 0=padding, 1..24
-    seq_time_weekdays: dict # {domain: tensor [B, L]} 0=padding, 1..7
-    seq_time_span_buckets: dict  # {domain: tensor [B, L]} inter-event gap buckets
+    seq_time_cycles: dict  # {domain: tensor [B, L, C]}
 
 
 USER_DENSE_PAIR_START = 256
@@ -1664,8 +1662,9 @@ class PCVRHyFormer(nn.Module):
         seq_causal: bool = False,
         action_num: int = 1,
         num_time_buckets: int = 65,
-        num_time_span_buckets: int = 0,
-        use_calendar_time: bool = True,
+        seq_time_cycle_dim: int = 6,
+        timestamp_cycle_dim: int = 0,
+        timestamp_id_dim: int = 3,
         rank_mixer_mode: str = 'full',
         use_rope: bool = False,
         rope_base: float = 10000.0,
@@ -1704,8 +1703,9 @@ class PCVRHyFormer(nn.Module):
         self.seq_domains = sorted(seq_vocab_sizes.keys())  # deterministic order
         self.num_sequences = len(self.seq_domains)
         self.num_time_buckets = num_time_buckets
-        self.num_time_span_buckets = num_time_span_buckets
-        self.use_calendar_time = use_calendar_time
+        self.seq_time_cycle_dim = seq_time_cycle_dim
+        self.timestamp_cycle_dim = timestamp_cycle_dim
+        self.timestamp_id_dim = timestamp_id_dim
         self.rank_mixer_mode = rank_mixer_mode
         self.use_rope = use_rope
         self.emb_skip_threshold = emb_skip_threshold
@@ -1902,18 +1902,26 @@ class PCVRHyFormer(nn.Module):
         if num_time_buckets > 0:
             self.time_embedding = nn.Embedding(num_time_buckets, d_model, padding_idx=0)
 
-        # ================== Calendar / Inter-event Time Feature Embeddings ==================
-        if use_calendar_time:
-            self.hour_embedding = nn.Embedding(25, d_model, padding_idx=0)
-            self.weekday_embedding = nn.Embedding(8, d_model, padding_idx=0)
-            self.cyclical_time_proj = nn.Linear(4, d_model, bias=False)
-
-        if use_calendar_time or num_time_span_buckets > 0:
-            self.time_feature_norm = nn.LayerNorm(d_model)
-
-        if num_time_span_buckets > 0:
-            self.time_span_embedding = nn.Embedding(
-                num_time_span_buckets, d_model, padding_idx=0)
+        if seq_time_cycle_dim > 0:
+            self.seq_time_cycle_proj = nn.Sequential(
+                nn.Linear(seq_time_cycle_dim, d_model, bias=False),
+                nn.LayerNorm(d_model),
+            )
+        if timestamp_cycle_dim > 0:
+            self.timestamp_cycle_mlp = nn.Sequential(
+                nn.Linear(timestamp_cycle_dim, d_model),
+                nn.SiLU(),
+                nn.Linear(d_model, d_model),
+                nn.LayerNorm(d_model),
+            )
+        if timestamp_id_dim > 0:
+            self.timestamp_hour_embedding = nn.Embedding(25, d_model, padding_idx=0)
+            self.timestamp_day_embedding = nn.Embedding(32, d_model, padding_idx=0)
+            self.timestamp_month_embedding = nn.Embedding(13, d_model, padding_idx=0)
+            self.timestamp_id_norm = nn.LayerNorm(d_model)
+        if timestamp_cycle_dim > 0 or timestamp_id_dim > 0:
+            self.timestamp_fusion_gate = nn.Linear(d_model, d_model)
+            nn.init.constant_(self.timestamp_fusion_gate.bias, -2.0)
 
         # ================== Temporal Attention Bias (optional) ==================
         if use_temporal_bias:
@@ -1922,15 +1930,6 @@ class PCVRHyFormer(nn.Module):
         else:
             self.temporal_bias = None
             self.seq_temporal_bias = None
-
-        # ================== Inter-event Time Gap Embedding (optional) ==================
-        if use_time_gap:
-            self.gap_proj = nn.Sequential(
-                nn.Linear(1, d_model),
-                nn.SiLU(),
-            )
-        else:
-            self.gap_proj = None
 
         # ================== HyFormer Components ==================
         # MultiSeqQueryGenerator
@@ -2075,16 +2074,14 @@ class PCVRHyFormer(nn.Module):
             nn.init.xavier_normal_(self.time_embedding.weight.data)
             self.time_embedding.weight.data[0, :] = 0
 
-        if self.use_calendar_time:
-            nn.init.xavier_normal_(self.hour_embedding.weight.data)
-            self.hour_embedding.weight.data[0, :] = 0
-            nn.init.xavier_normal_(self.weekday_embedding.weight.data)
-            self.weekday_embedding.weight.data[0, :] = 0
-            nn.init.xavier_normal_(self.cyclical_time_proj.weight.data)
-
-        if self.num_time_span_buckets > 0:
-            nn.init.xavier_normal_(self.time_span_embedding.weight.data)
-            self.time_span_embedding.weight.data[0, :] = 0
+        if self.timestamp_id_dim > 0:
+            for emb in (
+                self.timestamp_hour_embedding,
+                self.timestamp_day_embedding,
+                self.timestamp_month_embedding,
+            ):
+                nn.init.xavier_normal_(emb.weight.data)
+                emb.weight.data[0, :] = 0
 
     def reinit_high_cardinality_params(
         self, cardinality_threshold: int = 10000
@@ -2171,10 +2168,8 @@ class PCVRHyFormer(nn.Module):
         # time_embedding is always preserved
         if self.num_time_buckets > 0:
             skip_count += 1
-        if self.use_calendar_time:
-            skip_count += 2
-        if self.num_time_span_buckets > 0:
-            skip_count += 1
+        if self.timestamp_id_dim > 0:
+            skip_count += 3
 
         logging.info(f"Re-initialized {reinit_count} high-cardinality Embeddings "
                      f"(vocab>{cardinality_threshold}), kept {skip_count}")
@@ -2229,11 +2224,8 @@ class PCVRHyFormer(nn.Module):
         is_id: List[bool],
         emb_index: List[int],
         time_bucket_ids: torch.Tensor,
+        time_cycle_feats: torch.Tensor,
         hash_embs: Optional[nn.ModuleDict] = None,
-        time_gap: Optional[torch.Tensor] = None,
-        time_hour_ids: Optional[torch.Tensor] = None,
-        time_weekday_ids: Optional[torch.Tensor] = None,
-        time_span_bucket_ids: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Embeds a sequence domain by concatenating sideinfo embeddings and projecting to d_model."""
         B, S, L = seq.shape
@@ -2261,35 +2253,34 @@ class PCVRHyFormer(nn.Module):
         # Add time bucket embedding (all-zero ids produce zero vectors via padding_idx=0)
         if self.num_time_buckets > 0:
             token_emb = token_emb + self.time_embedding(time_bucket_ids)
-
-        # Add absolute calendar-time features from event timestamps.
-        if self.use_calendar_time and time_hour_ids is not None and time_weekday_ids is not None:
-            hour_emb = self.time_feature_norm(self.hour_embedding(time_hour_ids))
-            weekday_emb = self.time_feature_norm(self.weekday_embedding(time_weekday_ids))
-
-            valid = (time_hour_ids != 0).to(dtype=token_emb.dtype).unsqueeze(-1)
-            hour_float = (time_hour_ids.clamp_min(1) - 1).to(dtype=token_emb.dtype)
-            weekday_float = (time_weekday_ids.clamp_min(1) - 1).to(dtype=token_emb.dtype)
-            cyclical_features = torch.stack([
-                torch.sin(2 * math.pi * hour_float / 24.0),
-                torch.cos(2 * math.pi * hour_float / 24.0),
-                torch.sin(2 * math.pi * weekday_float / 7.0),
-                torch.cos(2 * math.pi * weekday_float / 7.0),
-            ], dim=-1)
-            cyclical_emb = self.time_feature_norm(
-                self.cyclical_time_proj(cyclical_features) * valid)
-            token_emb = token_emb + hour_emb + weekday_emb + cyclical_emb
-
-        # Add discrete inter-event gap bucket embedding.
-        if self.num_time_span_buckets > 0 and time_span_bucket_ids is not None:
-            token_emb = token_emb + self.time_feature_norm(
-                self.time_span_embedding(time_span_bucket_ids))
-
-        # Add inter-event gap embedding
-        if self.gap_proj is not None and time_gap is not None:
-            token_emb = token_emb + self.gap_proj(time_gap.unsqueeze(-1))
+        if self.seq_time_cycle_dim > 0:
+            token_emb = token_emb + F.silu(self.seq_time_cycle_proj(time_cycle_feats.float()))
 
         return token_emb
+
+    def _add_timestamp_cycle_to_ns(
+        self,
+        ns_tokens: torch.Tensor,
+        timestamp_ids: torch.Tensor,
+        timestamp_cycle_feats: torch.Tensor,
+    ) -> torch.Tensor:
+        """Adds sample-level timestamp features to every NS token."""
+        if self.timestamp_cycle_dim <= 0 and self.timestamp_id_dim <= 0:
+            return ns_tokens
+        time_parts = []
+        if self.timestamp_id_dim > 0:
+            ids = timestamp_ids.long()
+            id_emb = (
+                self.timestamp_hour_embedding(ids[:, 0])
+                + self.timestamp_day_embedding(ids[:, 1])
+                + self.timestamp_month_embedding(ids[:, 2])
+            )
+            time_parts.append(self.timestamp_id_norm(id_emb))
+        if self.timestamp_cycle_dim > 0:
+            time_parts.append(self.timestamp_cycle_mlp(timestamp_cycle_feats.float()))
+        time_emb = torch.stack(time_parts, dim=0).sum(dim=0)
+        gate = torch.sigmoid(self.timestamp_fusion_gate(time_emb)).unsqueeze(1)
+        return ns_tokens + gate * time_emb.unsqueeze(1)
 
     def _make_padding_mask(
         self, seq_len: torch.Tensor, max_len: int
@@ -2449,29 +2440,26 @@ class PCVRHyFormer(nn.Module):
         if self.use_se_net:
             ns_tokens = self.se_gate(ns_tokens)
 
+        ns_tokens = self._add_timestamp_cycle_to_ns(
+            ns_tokens, inputs.timestamp_ids, inputs.timestamp_cycles)
+
         # 2. Embed each sequence domain (dynamic)
         seq_tokens_list = []
         seq_masks_list = []
         for domain in self.seq_domains:
-            tg = inputs.seq_time_gaps[domain] if self.use_time_gap else None
             tokens = self._embed_seq_domain(
                 inputs.seq_data[domain],
                 self._seq_embs[domain], self._seq_proj[domain],
                 self._seq_is_id[domain], self._seq_emb_index[domain],
                 inputs.seq_time_buckets[domain],
-                hash_embs=self._seq_hash_embs[domain] if domain in self._seq_hash_embs else None,
-                time_gap=tg,
-                time_hour_ids=inputs.seq_time_hours[domain],
-                time_weekday_ids=inputs.seq_time_weekdays[domain],
-                time_span_bucket_ids=inputs.seq_time_span_buckets[domain])
+                inputs.seq_time_cycles[domain],
+                hash_embs=self._seq_hash_embs[domain] if domain in self._seq_hash_embs else None)
             seq_tokens_list.append(tokens)
             mask = self._make_padding_mask(inputs.seq_lens[domain], inputs.seq_data[domain].shape[2])
             seq_masks_list.append(mask)
 
         # 3. Collect time deltas for temporal attention bias
         time_delta_list = None
-        if self.use_temporal_bias:
-            time_delta_list = [inputs.seq_time_deltas[domain] for domain in self.seq_domains]
 
         # 5. Generate independent Q tokens per sequence via MultiSeqQueryGenerator
         q_tokens_list = self.query_generator(
@@ -2530,27 +2518,24 @@ class PCVRHyFormer(nn.Module):
         if self.use_se_net:
             ns_tokens = self.se_gate(ns_tokens)
 
+        ns_tokens = self._add_timestamp_cycle_to_ns(
+            ns_tokens, inputs.timestamp_ids, inputs.timestamp_cycles)
+
         seq_tokens_list = []
         seq_masks_list = []
         for domain in self.seq_domains:
-            tg = inputs.seq_time_gaps[domain] if self.use_time_gap else None
             tokens = self._embed_seq_domain(
                 inputs.seq_data[domain],
                 self._seq_embs[domain], self._seq_proj[domain],
                 self._seq_is_id[domain], self._seq_emb_index[domain],
                 inputs.seq_time_buckets[domain],
-                hash_embs=self._seq_hash_embs[domain] if domain in self._seq_hash_embs else None,
-                time_gap=tg,
-                time_hour_ids=inputs.seq_time_hours[domain],
-                time_weekday_ids=inputs.seq_time_weekdays[domain],
-                time_span_bucket_ids=inputs.seq_time_span_buckets[domain])
+                inputs.seq_time_cycles[domain],
+                hash_embs=self._seq_hash_embs[domain] if domain in self._seq_hash_embs else None)
             seq_tokens_list.append(tokens)
             mask = self._make_padding_mask(inputs.seq_lens[domain], inputs.seq_data[domain].shape[2])
             seq_masks_list.append(mask)
 
         time_delta_list = None
-        if self.use_temporal_bias:
-            time_delta_list = [inputs.seq_time_deltas[domain] for domain in self.seq_domains]
 
         q_tokens_list = self.query_generator(
             target_emb, ns_tokens, seq_tokens_list, seq_masks_list)

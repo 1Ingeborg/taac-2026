@@ -131,16 +131,11 @@ BUCKET_BOUNDARIES = np.array([
 # ``--use_time_buckets`` and derive the concrete bucket count from here.
 NUM_TIME_BUCKETS = len(BUCKET_BOUNDARIES) + 1
 
-# Inter-event gap bucket boundaries, following a coarser human-time scale than
-# the recency buckets above.  These buckets describe time between adjacent
-# historical behaviors inside one sequence.
-TIME_SPAN_BUCKET_BOUNDARIES = np.array([
-    30, 60, 180, 300, 600, 900, 1800, 3600,
-    10800, 21600, 43200, 86400, 172800, 345600, 604800,
-], dtype=np.int64)
-
-# Includes padding=0 plus all np.searchsorted buckets after +1.
-NUM_TIME_SPAN_BUCKETS = len(TIME_SPAN_BUCKET_BOUNDARIES) + 2
+SEQ_TIME_CYCLE_DIM = 6
+TIMESTAMP_ID_DIM = 3
+SECONDS_PER_HOUR = 60 * 60
+SECONDS_PER_DAY = 24 * SECONDS_PER_HOUR
+CHINA_TZ_OFFSET_SECONDS = 8 * SECONDS_PER_HOUR
 
 
 class PCVRParquetDataset(IterableDataset):
@@ -231,22 +226,14 @@ class PCVRParquetDataset(IterableDataset):
         self._buf_user_dense = np.zeros((B, self.user_dense_schema.total_dim), dtype=np.float32)
         self._buf_seq = {}
         self._buf_seq_tb = {}
-        self._buf_seq_td = {}
-        self._buf_seq_tg = {}
-        self._buf_seq_hour = {}
-        self._buf_seq_weekday = {}
-        self._buf_seq_span = {}
+        self._buf_seq_tc = {}
         self._buf_seq_lens = {}
         for domain in self.seq_domains:
             max_len = self._seq_maxlen[domain]
             n_feats = len(self.sideinfo_fids[domain])
             self._buf_seq[domain] = np.zeros((B, n_feats, max_len), dtype=np.int64)
             self._buf_seq_tb[domain] = np.zeros((B, max_len), dtype=np.int64)
-            self._buf_seq_td[domain] = np.zeros((B, max_len), dtype=np.float32)
-            self._buf_seq_tg[domain] = np.zeros((B, max_len), dtype=np.float32)
-            self._buf_seq_hour[domain] = np.zeros((B, max_len), dtype=np.int64)
-            self._buf_seq_weekday[domain] = np.zeros((B, max_len), dtype=np.int64)
-            self._buf_seq_span[domain] = np.zeros((B, max_len), dtype=np.int64)
+            self._buf_seq_tc[domain] = np.zeros((B, max_len, SEQ_TIME_CYCLE_DIM), dtype=np.float32)
             self._buf_seq_lens[domain] = np.zeros(B, dtype=np.int64)
 
         # ---- Pre-compute (col_idx, offset, vocab_size) plans for int columns ----
@@ -527,12 +514,121 @@ class PCVRParquetDataset(IterableDataset):
 
         return padded
 
+    def _fill_seq_time_cycle(
+        self,
+        out: "npt.NDArray[np.float32]",
+        ts_padded: "npt.NDArray[np.int64]",
+    ) -> None:
+        """Fill token-level hour/day/month cycle features from sequence timestamps."""
+        out[:] = 0.0
+        valid = ts_padded > 0
+        if not valid.any():
+            return
+
+        local_ts = ts_padded + CHINA_TZ_OFFSET_SECONDS
+        second_of_hour = local_ts % SECONDS_PER_HOUR
+        second_of_day = local_ts % SECONDS_PER_DAY
+        local_dt = local_ts.astype('datetime64[s]')
+        month_start = local_dt.astype('datetime64[M]').astype('datetime64[s]')
+        next_month_start = (
+            local_dt.astype('datetime64[M]') + np.timedelta64(1, 'M')
+        ).astype('datetime64[s]')
+        second_of_month = (
+            local_dt - month_start
+        ).astype('timedelta64[s]').astype(np.float32)
+        seconds_per_month = (
+            next_month_start - month_start
+        ).astype('timedelta64[s]').astype(np.float32)
+
+        hour_angle = (2.0 * np.pi * second_of_hour.astype(np.float32)) / float(SECONDS_PER_HOUR)
+        day_angle = (2.0 * np.pi * second_of_day.astype(np.float32)) / float(SECONDS_PER_DAY)
+        month_angle = (2.0 * np.pi * second_of_month) / seconds_per_month
+
+        out[:, :, 0] = np.sin(hour_angle)
+        out[:, :, 1] = np.cos(hour_angle)
+        out[:, :, 2] = np.sin(day_angle)
+        out[:, :, 3] = np.cos(day_angle)
+        out[:, :, 4] = np.sin(month_angle)
+        out[:, :, 5] = np.cos(month_angle)
+        out[~valid] = 0.0
+
+    def _fill_timestamp_time_cycle(
+        self,
+        out: "npt.NDArray[np.float32]",
+        timestamps: "npt.NDArray[np.int64]",
+    ) -> None:
+        """Fill sample-level hour/day/month cycle features from row timestamps."""
+        out[:] = 0.0
+        valid = timestamps > 0
+        if not valid.any():
+            return
+
+        local_ts = timestamps + CHINA_TZ_OFFSET_SECONDS
+        second_of_hour = local_ts % SECONDS_PER_HOUR
+        second_of_day = local_ts % SECONDS_PER_DAY
+        local_dt = local_ts.astype('datetime64[s]')
+        month_start = local_dt.astype('datetime64[M]').astype('datetime64[s]')
+        next_month_start = (
+            local_dt.astype('datetime64[M]') + np.timedelta64(1, 'M')
+        ).astype('datetime64[s]')
+        second_of_month = (
+            local_dt - month_start
+        ).astype('timedelta64[s]').astype(np.float32)
+        seconds_per_month = (
+            next_month_start - month_start
+        ).astype('timedelta64[s]').astype(np.float32)
+
+        hour_angle = (2.0 * np.pi * second_of_hour.astype(np.float32)) / float(SECONDS_PER_HOUR)
+        day_angle = (2.0 * np.pi * second_of_day.astype(np.float32)) / float(SECONDS_PER_DAY)
+        month_angle = (2.0 * np.pi * second_of_month) / seconds_per_month
+
+        out[:, 0] = np.sin(hour_angle)
+        out[:, 1] = np.cos(hour_angle)
+        out[:, 2] = np.sin(day_angle)
+        out[:, 3] = np.cos(day_angle)
+        out[:, 4] = np.sin(month_angle)
+        out[:, 5] = np.cos(month_angle)
+        out[~valid] = 0.0
+
+    def _fill_timestamp_ids(
+        self,
+        out: "npt.NDArray[np.int64]",
+        timestamps: "npt.NDArray[np.int64]",
+    ) -> None:
+        """Fill sample-level hour/day/month categorical ids from row timestamps."""
+        out[:] = 0
+        valid = timestamps > 0
+        if not valid.any():
+            return
+
+        local_ts = timestamps + CHINA_TZ_OFFSET_SECONDS
+        second_of_day = local_ts % SECONDS_PER_DAY
+        local_dt = local_ts.astype('datetime64[s]')
+        local_day = local_dt.astype('datetime64[D]')
+        local_month = local_dt.astype('datetime64[M]')
+        month_start_day = local_month.astype('datetime64[D]')
+
+        hour_id = (second_of_day // SECONDS_PER_HOUR).astype(np.int64) + 1
+        day_id = (
+            local_day - month_start_day
+        ).astype('timedelta64[D]').astype(np.int64) + 1
+        month_id = (local_month.astype(np.int64) % 12) + 1
+
+        out[:, 0] = hour_id
+        out[:, 1] = day_id
+        out[:, 2] = month_id
+        out[~valid] = 0
+
     def _convert_batch(self, batch: "pa.RecordBatch") -> Dict[str, Any]:
         """Convert an Arrow RecordBatch into a training-ready dict of tensors."""
         B = batch.num_rows
 
         # ---- meta ----
         timestamps = batch.column(self._col_idx['timestamp']).to_numpy().astype(np.int64)
+        timestamp_cycle = np.zeros((B, SEQ_TIME_CYCLE_DIM), dtype=np.float32)
+        self._fill_timestamp_time_cycle(timestamp_cycle, timestamps)
+        timestamp_ids = np.zeros((B, TIMESTAMP_ID_DIM), dtype=np.int64)
+        self._fill_timestamp_ids(timestamp_ids, timestamps)
         if self.is_training:
             labels = (batch.column(self._col_idx['label_type']).fill_null(0)
                       .to_numpy(zero_copy_only=False).astype(np.int64) == 2).astype(np.int64)
@@ -604,6 +700,8 @@ class PCVRParquetDataset(IterableDataset):
             'item_dense_feats': torch.zeros(B, 0, dtype=torch.float32),
             'label': torch.from_numpy(labels),
             'timestamp': torch.from_numpy(timestamps),
+            'timestamp_cycle': torch.from_numpy(timestamp_cycle),
+            'timestamp_ids': torch.from_numpy(timestamp_ids),
             'user_id': user_ids,
             '_seq_domains': self.seq_domains,
         }
@@ -657,6 +755,8 @@ class PCVRParquetDataset(IterableDataset):
             # Time bucketing.
             time_bucket = self._buf_seq_tb[domain][:B]
             time_bucket[:] = 0
+            time_cycle = self._buf_seq_tc[domain][:B]
+            time_cycle[:] = 0.0
             if ts_ci is not None:
                 ts_col = batch.column(ts_ci)
                 ts_offs = ts_col.offsets.to_numpy()
@@ -671,6 +771,8 @@ class PCVRParquetDataset(IterableDataset):
                         continue
                     ul = min(rl, max_len)
                     ts_padded[i, :ul] = ts_vals[s:s + ul]
+
+                self._fill_seq_time_cycle(time_cycle, ts_padded)
 
                 ts_expanded = timestamps.reshape(-1, 1)
                 time_diff = np.maximum(ts_expanded - ts_padded, 0)
@@ -692,63 +794,7 @@ class PCVRParquetDataset(IterableDataset):
                 time_bucket[:] = buckets
 
             result[f'{domain}_time_bucket'] = torch.from_numpy(time_bucket.copy())
-
-            # Raw log-compressed time deltas for Temporal Attention Bias.
-            time_delta = self._buf_seq_td[domain][:B]
-            time_delta[:] = 0.0
-            if ts_ci is not None:
-                td_float = np.log1p(time_diff.astype(np.float32) / 3600.0)
-                td_float[ts_padded == 0] = 0.0
-                time_delta[:] = td_float
-            result[f'{domain}_time_delta'] = torch.from_numpy(time_delta.copy())
-
-            # Inter-event gap: time between adjacent behaviors in sequence.
-            time_gap = self._buf_seq_tg[domain][:B]
-            time_gap[:] = 0.0
-            if ts_ci is not None:
-                # ts_padded is in descending order, so gap[i] = ts[i] - ts[i+1]
-                gaps = np.zeros((B, max_len), dtype=np.float32)
-                gaps[:, :-1] = (ts_padded[:, :-1] - ts_padded[:, 1:]).astype(np.float32)
-                gaps[gaps < 0] = 0.0
-                gaps[ts_padded == 0] = 0.0
-                # Also zero out the position right before padding starts
-                for i in range(B):
-                    l = int(lengths[i])
-                    if l > 0 and l < max_len:
-                        gaps[i, l - 1] = 0.0
-                time_gap[:] = np.log1p(gaps / 60.0)  # convert to minutes + log compress
-            result[f'{domain}_time_gap'] = torch.from_numpy(time_gap.copy())
-
-            # Calendar-time ids from the event timestamp itself.  0 remains
-            # padding; valid hours are 1..24 and valid weekdays are 1..7.
-            time_hour = self._buf_seq_hour[domain][:B]
-            time_weekday = self._buf_seq_weekday[domain][:B]
-            time_hour[:] = 0
-            time_weekday[:] = 0
-            if ts_ci is not None:
-                valid_ts = ts_padded > 0
-                hour_ids = ((ts_padded // 3600) % 24 + 1).astype(np.int64)
-                weekday_ids = ((ts_padded // 86400) % 7 + 1).astype(np.int64)
-                hour_ids[~valid_ts] = 0
-                weekday_ids[~valid_ts] = 0
-                time_hour[:] = hour_ids
-                time_weekday[:] = weekday_ids
-            result[f'{domain}_time_hour'] = torch.from_numpy(time_hour.copy())
-            result[f'{domain}_time_weekday'] = torch.from_numpy(time_weekday.copy())
-
-            # Discrete inter-event gap bucket, complementary to the continuous
-            # log-compressed time_gap above.
-            time_span = self._buf_seq_span[domain][:B]
-            time_span[:] = 0
-            if ts_ci is not None:
-                raw_span_buckets = np.searchsorted(
-                    TIME_SPAN_BUCKET_BOUNDARIES,
-                    gaps.astype(np.int64).ravel(),
-                )
-                span_ids = raw_span_buckets.reshape(B, max_len) + 1
-                span_ids[gaps <= 0] = 0
-                time_span[:] = span_ids
-            result[f'{domain}_time_span_bucket'] = torch.from_numpy(time_span.copy())
+            result[f'{domain}_time_cycle'] = torch.from_numpy(time_cycle.copy())
 
         return result
 
