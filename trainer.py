@@ -225,18 +225,16 @@ class PCVRHyFormerRankingTrainer:
         diffs = pos_logits.unsqueeze(1) - neg_logits.unsqueeze(0)
         return F.softplus(-diffs).mean()
 
-    def _build_step_dir_name(self, global_step: int, is_best: bool = False) -> str:
-        """Build a checkpoint sub-directory name such as
-        ``global_step2500.layer=2.head=4.hidden=64[.best_model]``.
+    def _build_epoch_dir_name(self, epoch: int, global_step: int) -> str:
+        """Build an epoch checkpoint directory name.
+
+        Example: ``epoch3.global_step2500.layer=2.head=4.hidden=64``.
         """
-        parts = [f"global_step{global_step}"]
+        parts = [f"epoch{epoch}", f"global_step{global_step}"]
         for key in ("layer", "head", "hidden"):
             if key in self.ckpt_params:
                 parts.append(f"{key}={self.ckpt_params[key]}")
-        name = ".".join(parts)
-        if is_best:
-            name += ".best_model"
-        return name
+        return ".".join(parts)
 
     def _write_sidecar_files(self, ckpt_dir: str) -> None:
         """Write sidecar files next to a ``model.pt``.
@@ -280,41 +278,44 @@ class PCVRHyFormerRankingTrainer:
             with open(os.path.join(ckpt_dir, 'train_config.json'), 'w') as f:
                 json.dump(cfg_to_dump, f, indent=2)
 
-    def _save_step_checkpoint(
+    def _save_epoch_checkpoint(
         self,
+        epoch: int,
         global_step: int,
-        is_best: bool = False,
-        skip_model_file: bool = False,
     ) -> str:
-        """Save ``model.pt`` plus sidecar files under a ``global_step`` sub-dir.
+        """Save ``model.pt`` plus sidecar files under an epoch sub-dir.
 
         Args:
+            epoch: current epoch number used to name the directory.
             global_step: current global step used to name the directory.
-            is_best: whether this is a new-best checkpoint.
-            skip_model_file: if True, skip writing ``model.pt`` (because the
-                caller, e.g. EarlyStopping, has already persisted it to the
-                same path). Sidecar files are still (re)written.
 
         Returns:
             The absolute path of the checkpoint directory.
         """
-        dir_name = self._build_step_dir_name(global_step, is_best=is_best)
+        dir_name = self._build_epoch_dir_name(epoch, global_step)
         ckpt_dir = os.path.join(self.save_dir, dir_name)
         os.makedirs(ckpt_dir, exist_ok=True)
-        if not skip_model_file:
-            torch.save(self.model.state_dict(), os.path.join(ckpt_dir, "model.pt"))
+        torch.save(self.model.state_dict(), os.path.join(ckpt_dir, "model.pt"))
         self._write_sidecar_files(ckpt_dir)
         logging.info(f"Saved checkpoint to {ckpt_dir}/model.pt")
         return ckpt_dir
 
-    def _remove_old_best_dirs(self) -> None:
-        """Delete stale ``*.best_model`` directories so that only the latest
-        best checkpoint is kept on disk.
+    def _write_best_sidecars(self) -> None:
+        """Write sidecars next to the single best-model checkpoint.
+
+        ``EarlyStopping`` writes ``best_model/model.pt`` itself; this method
+        keeps the directory self-contained for Evaluation/infer.py.
         """
-        pattern = os.path.join(self.save_dir, "global_step*.best_model")
+        best_dir = os.path.join(self.save_dir, "best_model")
+        self._write_sidecar_files(best_dir)
+        logging.info(f"Saved best checkpoint sidecars to {best_dir}")
+
+    def _remove_legacy_best_dirs(self) -> None:
+        """Delete stale legacy ``*.best_model`` dirs from older runs."""
+        pattern = os.path.join(self.save_dir, "*.best_model")
         for old_dir in glob.glob(pattern):
             shutil.rmtree(old_dir)
-            logging.info(f"Removed old best_model dir: {old_dir}")
+            logging.info(f"Removed old legacy best_model dir: {old_dir}")
 
     def _batch_to_device(self, batch: Dict[str, Any]) -> Dict[str, Any]:
         """Move all tensors in ``batch`` to ``self.device`` (``non_blocking=True``,
@@ -330,6 +331,7 @@ class PCVRHyFormerRankingTrainer:
 
     def _handle_validation_result(
         self,
+        epoch: int,
         total_step: int,
         val_auc: float,
         val_logloss: float,
@@ -351,12 +353,9 @@ class PCVRHyFormerRankingTrainer:
             })
             return
 
-        best_dir = os.path.join(
-            self.save_dir,
-            self._build_step_dir_name(total_step, is_best=True),
-        )
+        best_dir = os.path.join(self.save_dir, "best_model")
         self.early_stopping.checkpoint_path = os.path.join(best_dir, "model.pt")
-        self._remove_old_best_dirs()
+        self._remove_legacy_best_dirs()
 
         # Save EMA weights if available (better generalization)
         if self.ema is not None:
@@ -373,8 +372,7 @@ class PCVRHyFormerRankingTrainer:
         if self.early_stopping.best_score != old_best and os.path.exists(
             self.early_stopping.checkpoint_path
         ):
-            self._save_step_checkpoint(
-                total_step, is_best=True, skip_model_file=True)
+            self._write_best_sidecars()
 
     def train(self) -> None:
         """Main training loop: iterates over epochs, performs step-level and
@@ -415,7 +413,7 @@ class PCVRHyFormerRankingTrainer:
                         self.writer.add_scalar('AUC/valid', val_auc, total_step)
                         self.writer.add_scalar('LogLoss/valid', val_logloss, total_step)
 
-                    self._handle_validation_result(total_step, val_auc, val_logloss)
+                    self._handle_validation_result(epoch, total_step, val_auc, val_logloss)
 
                     if self.early_stopping.early_stop:
                         logging.info(f"Early stopping at step {total_step}")
@@ -433,7 +431,8 @@ class PCVRHyFormerRankingTrainer:
                 self.writer.add_scalar('AUC/valid', val_auc, total_step)
                 self.writer.add_scalar('LogLoss/valid', val_logloss, total_step)
 
-            self._handle_validation_result(total_step, val_auc, val_logloss)
+            self._save_epoch_checkpoint(epoch, total_step)
+            self._handle_validation_result(epoch, total_step, val_auc, val_logloss)
 
             if self.early_stopping.early_stop:
                 logging.info(f"Early stopping at epoch {epoch}")
