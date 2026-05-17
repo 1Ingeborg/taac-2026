@@ -241,6 +241,10 @@ def resolve_model_cfg(train_config: Dict[str, Any]) -> Dict[str, Any]:
                 f"train_config missing '{key}', using fallback = {cfg[key]}"
             )
 
+    if train_config.get("disable_high_missing_dropout", False):
+        cfg["high_missing_feature_dropout"] = {}
+        cfg["group_dropout"] = []
+
     return cfg
 
 
