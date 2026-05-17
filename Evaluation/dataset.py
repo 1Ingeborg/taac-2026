@@ -142,7 +142,7 @@ class PCVRParquetDataset(IterableDataset):
     """PCVR dataset that reads raw multi-column Parquet directly.
 
     - int features: scalar or list (multi-hot); 0 is reserved for padding,
-      valid positive ids are kept unchanged, and out-of-vocab positive ids
+      valid positive ids are kept unchanged, and negative or out-of-vocab ids
       are mapped to the feature's last embedding slot.
     - dense features: ``list<float>``, variable-length padded up to ``max_dim``.
     - sequence features: ``list<int64>``, grouped by domain; includes side-info
@@ -407,8 +407,8 @@ class PCVRParquetDataset(IterableDataset):
         arr: "npt.NDArray[np.int64]",
         vocab_size: int,
     ) -> None:
-        """Record out-of-bound positive ids without printing to the console."""
-        oob_mask = arr >= vocab_size
+        """Record anomaly ids without printing to the console."""
+        oob_mask = (arr < 0) | (arr >= vocab_size)
         if not oob_mask.any():
             return
         key = (group, col_idx)
@@ -441,9 +441,9 @@ class PCVRParquetDataset(IterableDataset):
         """Encode categorical ids in-place.
 
         Encoding layout:
-          - 0: padding / missing / non-positive ids
+          - 0: padding / missing
           - 1..vocab_size-1: valid raw ids kept unchanged
-          - vocab_size: shared anomaly bucket for positive ids outside schema vocab
+          - vocab_size: shared anomaly bucket for negative or out-of-vocab ids
 
         ``nn.Embedding(vocab_size + 1, ..., padding_idx=0)`` already has slots
         ``0..vocab_size``, so this preserves the model parameter shape while
@@ -453,10 +453,10 @@ class PCVRParquetDataset(IterableDataset):
             arr[:] = 0
             return
 
-        oob_mask = arr >= vocab_size
+        oob_mask = (arr < 0) | (arr >= vocab_size)
         self._record_oob(group, col_idx, arr, vocab_size)
 
-        arr[arr <= 0] = 0
+        arr[arr == 0] = 0
         arr[oob_mask] = vocab_size
 
     def dump_oob_stats(self, path: Optional[str] = None) -> None:
@@ -489,8 +489,8 @@ class PCVRParquetDataset(IterableDataset):
     ) -> Tuple["npt.NDArray[np.int64]", "npt.NDArray[np.int64]"]:
         """Pad an Arrow ``ListArray`` of ints to shape ``[B, max_len]``.
 
-        Values <= 0 are mapped to 0 (padding). Note: the raw data contains -1
-        (missing); currently treated the same way as 0 (padding).
+        Zero values are kept as padding. Negative values are preserved here so
+        `_encode_vocab_ids` can map them to the anomaly bucket.
 
         Returns:
             A tuple ``(padded, lengths)`` where ``padded`` has shape
@@ -511,7 +511,6 @@ class PCVRParquetDataset(IterableDataset):
             padded[i, :use_len] = values[start:start + use_len]
             lengths[i] = use_len
 
-        padded[padded <= 0] = 0
         return padded, lengths
 
     # Backwards-compatible alias kept for bench_raw_dataset.py and other
