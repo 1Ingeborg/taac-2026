@@ -7,7 +7,7 @@ export KMP_DUPLICATE_LIB_OK="${KMP_DUPLICATE_LIB_OK:-TRUE}"
 
 DATA_DIR="${TRAIN_DATA_PATH:-${SCRIPT_DIR}/data_sample_1000_rowgroups}"
 GRID_ROOT="${DIN_GRID_ROOT:-${SCRIPT_DIR}/outputs/din_pairwise_grid}"
-PYTHON_BIN="${PYTHON_BIN:-conda run -n taac python}"
+PYTHON_BIN="${PYTHON_BIN:-python3}"
 
 mkdir -p "${GRID_ROOT}"
 : > "${GRID_ROOT}/manifest.jsonl"
