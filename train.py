@@ -146,6 +146,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--dropout_rate', type=float, default=0.01,
                         help='Dropout rate for the backbone '
                              '(seq id-embedding dropout is twice this value)')
+    parser.add_argument('--disable_high_missing_dropout', action='store_true', default=False,
+                        help='Disable high-missing feature dropout and group dropout')
     parser.add_argument('--seq_top_k', type=int, default=50,
                         help='Number of most-recent tokens kept by LongerEncoder '
                              '(only effective when --seq_encoder_type=longer)')
@@ -453,6 +455,9 @@ def main() -> None:
             pcvr_dataset.user_int_vocab_sizes,
         ),
     }
+    if args.disable_high_missing_dropout:
+        model_args["high_missing_feature_dropout"] = {}
+        model_args["group_dropout"] = []
 
     model = PCVRHyFormer(**model_args).to(args.device)
 
