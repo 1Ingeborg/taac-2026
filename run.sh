@@ -26,9 +26,8 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --ema_decay 0.999 \
     --label_smoothing 0.01 \
     --weight_decay 0.02 \
-    --loss_type focal \
-    --focal_alpha 0.5 \
-    --focal_gamma 3.0 \
+    --loss_type bce_pairwise \
+    --pairwise_lambda 0.05 \
     "$@"
 
 # ---- Alternative config: GroupNSTokenizer driven by ns_groups.json ----

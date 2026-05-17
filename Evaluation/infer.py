@@ -88,6 +88,9 @@ _FALLBACK_MODEL_CFG = {
 
     # Target-aware attention / NS / temporal switches
     "use_target_attention": True,
+    "din_attention_variant": "basic",
+    "use_din_query_pooling": False,
+    "target_match_gate_init": -3.0,
     "use_ns_self_attn": False,
     "use_ns_output_fusion": False,
     "use_temporal_bias": False,

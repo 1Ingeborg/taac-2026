@@ -135,10 +135,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--num_heads', type=int, default=4,
                         help='Number of attention heads (must satisfy d_model %% num_heads == 0)')
     parser.add_argument('--seq_encoder_type', type=str, default='transformer',
-                        choices=['swiglu', 'transformer', 'longer'],
+                        choices=['swiglu', 'transformer', 'din_mlp', 'longer'],
                         help='Sequence encoder variant: '
                              'swiglu = SwiGLU without attention, '
                              'transformer = standard self-attention, '
+                             'din_mlp = target-aware DIN pooling + MLP without self-attention, '
                              'longer = Top-K compressed encoder '
                              '(only this variant consumes --seq_top_k / --seq_causal)')
     parser.add_argument('--hidden_mult', type=int, default=4,
@@ -185,7 +186,7 @@ def parse_args() -> argparse.Namespace:
                         help='RoPE base frequency (default 10000)')
 
     # Loss function.
-    parser.add_argument('--loss_type', type=str, default='bce',
+    parser.add_argument('--loss_type', type=str, default='bce_pairwise',
                         choices=['bce', 'focal', 'bce_pairwise'],
                         help='Loss type: bce = BCEWithLogits, '
                              'focal = Focal Loss, '
@@ -277,6 +278,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--no_target_attention', dest='use_target_attention',
                         action='store_false',
                         help='Disable target-aware attention')
+    parser.add_argument('--din_attention_variant', type=str, default='basic',
+                        choices=['basic', 'strong'],
+                        help='DIN target residual variant: basic keeps the original '
+                             'one-hidden-layer scorer; strong uses a deeper scorer, '
+                             'larger hidden size, and dropout')
+    parser.add_argument('--use_din_query_pooling', action='store_true', default=False,
+                        help='Replace QueryGenerator sequence mean pooling with '
+                             'target-aware DIN pooling')
+    parser.add_argument('--no_din_query_pooling', dest='use_din_query_pooling',
+                        action='store_false',
+                        help='Disable DIN query pooling')
+    parser.add_argument('--target_match_gate_init', type=float, default=-3.0,
+                        help='Initial logit for the target-match residual gate')
 
     # NS self-attention (feature crossing inside HyFormerBlocks).
     parser.add_argument('--use_ns_self_attn', action='store_true', default=False,
@@ -443,6 +457,9 @@ def main() -> None:
         "use_se_net": args.use_se_net,
         "hash_bucket_size": args.hash_bucket_size,
         "use_target_attention": args.use_target_attention,
+        "din_attention_variant": args.din_attention_variant,
+        "use_din_query_pooling": args.use_din_query_pooling,
+        "target_match_gate_init": args.target_match_gate_init,
         "use_ns_self_attn": args.use_ns_self_attn,
         "use_ns_output_fusion": args.use_ns_output_fusion,
         "use_temporal_bias": args.use_temporal_bias,

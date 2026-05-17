@@ -2,3 +2,8 @@
 !.gitignore
 !Evaluation/
 !Evaluation/**
+!collect_auc.py
+!run_din_grid.sh
+!run_din_top1_strong_gate15.sh
+!run_din_top2_strong_gate2.sh
+!run_din_top3_mlp_blocks2.sh

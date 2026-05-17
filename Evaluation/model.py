@@ -179,14 +179,32 @@ class DINTargetAttention(nn.Module):
     a weighted sum of key vectors.
     """
 
-    def __init__(self, d_model: int, hidden_dim: Optional[int] = None) -> None:
+    def __init__(
+        self,
+        d_model: int,
+        hidden_dim: Optional[int] = None,
+        dropout: float = 0.0,
+        enhanced: bool = False,
+    ) -> None:
         super().__init__()
         hidden_dim = hidden_dim or d_model
-        self.attn_mlp = nn.Sequential(
-            nn.Linear(4 * d_model, hidden_dim),
-            nn.PReLU(),
-            nn.Linear(hidden_dim, 1),
-        )
+        if enhanced:
+            self.attn_mlp = nn.Sequential(
+                nn.Linear(4 * d_model, hidden_dim),
+                nn.PReLU(),
+                nn.Dropout(dropout),
+                nn.Linear(hidden_dim, d_model),
+                nn.PReLU(),
+                nn.Dropout(dropout),
+                nn.Linear(d_model, 1),
+            )
+        else:
+            self.attn_mlp = nn.Sequential(
+                nn.Linear(4 * d_model, hidden_dim),
+                nn.PReLU(),
+                nn.Dropout(dropout),
+                nn.Linear(hidden_dim, 1),
+            )
 
     def forward(
         self,
@@ -561,11 +579,14 @@ class MultiSeqQueryGenerator(nn.Module):
         num_queries: int,
         num_sequences: int,
         hidden_mult: int = 4,
+        use_din_pooling: bool = False,
+        dropout: float = 0.0,
     ) -> None:
         super().__init__()
         self.num_queries = num_queries
         self.num_sequences = num_sequences
         self.d_model = d_model
+        self.use_din_pooling = use_din_pooling
 
         global_info_dim = (num_ns + 2) * d_model
 
@@ -585,6 +606,10 @@ class MultiSeqQueryGenerator(nn.Module):
             ])
             for _ in range(num_sequences)
         ])
+        self.din_poolers = nn.ModuleList([
+            DINTargetAttention(d_model, hidden_dim=d_model, dropout=dropout)
+            for _ in range(num_sequences)
+        ]) if use_din_pooling else None
 
     def forward(
         self,
@@ -610,12 +635,17 @@ class MultiSeqQueryGenerator(nn.Module):
 
         q_tokens_list = []
         for i in range(self.num_sequences):
-            # MeanPool(Seq_i)
             valid_mask = ~seq_padding_masks[i]  # True = valid
-            valid_mask_expanded = valid_mask.unsqueeze(-1).float()  # (B, L_i, 1)
-            seq_sum = (seq_tokens_list[i] * valid_mask_expanded).sum(dim=1)  # (B, D)
-            seq_count = valid_mask_expanded.sum(dim=1).clamp(min=1)  # (B, 1)
-            seq_pooled = seq_sum / seq_count  # (B, D)
+            if self.use_din_pooling and self.din_poolers is not None:
+                seq_pooled = self.din_poolers[i](
+                    target_emb, seq_tokens_list[i], seq_padding_masks[i])
+                has_valid = valid_mask.any(dim=1)
+                seq_pooled = seq_pooled * has_valid.to(dtype=seq_pooled.dtype).unsqueeze(-1)
+            else:
+                valid_mask_expanded = valid_mask.unsqueeze(-1).float()  # (B, L_i, 1)
+                seq_sum = (seq_tokens_list[i] * valid_mask_expanded).sum(dim=1)  # (B, D)
+                seq_count = valid_mask_expanded.sum(dim=1).clamp(min=1)  # (B, 1)
+                seq_pooled = seq_sum / seq_count  # (B, D)
 
             # GlobalInfo_i = Concat(target_emb, NS_flat, seq_pooled_i)
             global_info = torch.cat([target_emb, ns_flat, seq_pooled], dim=-1)
@@ -759,6 +789,70 @@ class TransformerEncoder(nn.Module):
         x = residual + x
 
         return x, key_padding_mask, time_delta
+
+
+class DINMLPSequenceEncoder(nn.Module):
+    """DIN-conditioned sequence encoder that avoids token-token self-attention."""
+
+    def __init__(
+        self,
+        d_model: int,
+        hidden_mult: int = 4,
+        dropout: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.norm1 = nn.LayerNorm(d_model)
+        self.norm2 = nn.LayerNorm(d_model)
+        self.din_pool = DINTargetAttention(
+            d_model, hidden_dim=d_model * 2, dropout=dropout, enhanced=True)
+        hidden_dim = d_model * hidden_mult
+        self.token_mlp = nn.Sequential(
+            nn.Linear(4 * d_model, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, d_model),
+            nn.Dropout(dropout),
+        )
+        self.ffn = nn.Sequential(
+            nn.Linear(d_model, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, d_model),
+            nn.Dropout(dropout),
+        )
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        key_padding_mask: Optional[torch.Tensor] = None,
+        rope_cos: Optional[torch.Tensor] = None,
+        rope_sin: Optional[torch.Tensor] = None,
+        time_delta: Optional[torch.Tensor] = None,
+        temporal_bias_module: Optional[nn.Module] = None,
+        target_emb: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        if target_emb is None:
+            valid = torch.ones(x.shape[:2], dtype=torch.bool, device=x.device)
+            if key_padding_mask is not None:
+                valid = ~key_padding_mask
+            valid_f = valid.to(dtype=x.dtype).unsqueeze(-1)
+            target_emb = (x * valid_f).sum(dim=1) / valid_f.sum(dim=1).clamp(min=1.0)
+
+        residual = x
+        x_norm = self.norm1(x)
+        din = self.din_pool(target_emb, x_norm, key_padding_mask)
+        if key_padding_mask is not None:
+            has_valid = (~key_padding_mask).any(dim=1)
+            din = din * has_valid.to(dtype=din.dtype).unsqueeze(-1)
+        din = din.unsqueeze(1).expand_as(x_norm)
+        update = self.token_mlp(torch.cat([x_norm, din, x_norm - din, x_norm * din], dim=-1))
+        x = residual + update
+
+        residual = x
+        x = self.norm2(x)
+        x = residual + self.ffn(x)
+        return x, key_padding_mask, time_delta
+
 
 class LongerEncoder(nn.Module):
     """Top-K compressed sequence encoder.
@@ -997,7 +1091,7 @@ def create_sequence_encoder(
     """Creates a sequence encoder of the specified type.
 
     Args:
-        encoder_type: One of 'swiglu', 'transformer', or 'longer'.
+        encoder_type: One of 'swiglu', 'transformer', 'din_mlp', or 'longer'.
         d_model: Model dimension.
         num_heads: Number of attention heads (used by transformer/longer).
         hidden_mult: FFN expansion multiplier.
@@ -1013,6 +1107,8 @@ def create_sequence_encoder(
         return SwiGLUEncoder(d_model, hidden_mult, dropout)
     elif encoder_type == 'transformer':
         return TransformerEncoder(d_model, num_heads, hidden_mult, dropout)
+    elif encoder_type == 'din_mlp':
+        return DINMLPSequenceEncoder(d_model, hidden_mult, dropout)
     elif encoder_type == 'longer':
         return LongerEncoder(d_model, num_heads, top_k, hidden_mult, dropout, causal)
     else:
@@ -1046,11 +1142,13 @@ class MultiSeqHyFormerBlock(nn.Module):
         causal: bool = False,
         rank_mixer_mode: str = 'full',
         use_ns_self_attn: bool = False,
+        seq_encoder_uses_target: bool = False,
     ) -> None:
         super().__init__()
         self.num_sequences = num_sequences
         self.num_queries = num_queries
         self.num_ns = num_ns
+        self.seq_encoder_uses_target = seq_encoder_uses_target
 
         # Independent sequence encoder per sequence
         self.seq_encoders = nn.ModuleList([
@@ -1100,6 +1198,7 @@ class MultiSeqHyFormerBlock(nn.Module):
         seq_time_deltas: Optional[List[torch.Tensor]] = None,
         query_temporal_bias: Optional[nn.Module] = None,
         seq_temporal_bias: Optional[nn.Module] = None,
+        target_emb: Optional[torch.Tensor] = None,
     ) -> Tuple[list, torch.Tensor, list, list, Optional[List[torch.Tensor]]]:
         """Processes one multi-sequence HyFormer block step.
 
@@ -1133,12 +1232,21 @@ class MultiSeqHyFormerBlock(nn.Module):
             rc = rope_cos_list[i] if rope_cos_list is not None else None
             rs = rope_sin_list[i] if rope_sin_list is not None else None
             td = seq_time_deltas[i] if seq_time_deltas is not None else None
-            result = self.seq_encoders[i](
-                seq_tokens_list[i], seq_padding_masks[i],
-                rope_cos=rc, rope_sin=rs,
-                time_delta=td,
-                temporal_bias_module=seq_temporal_bias,
-            )
+            if self.seq_encoder_uses_target:
+                result = self.seq_encoders[i](
+                    seq_tokens_list[i], seq_padding_masks[i],
+                    rope_cos=rc, rope_sin=rs,
+                    time_delta=td,
+                    temporal_bias_module=seq_temporal_bias,
+                    target_emb=target_emb,
+                )
+            else:
+                result = self.seq_encoders[i](
+                    seq_tokens_list[i], seq_padding_masks[i],
+                    rope_cos=rc, rope_sin=rs,
+                    time_delta=td,
+                    temporal_bias_module=seq_temporal_bias,
+                )
             if len(result) == 3:
                 next_seq_i, mask_i, next_td_i = result
             else:
@@ -1720,6 +1828,9 @@ class PCVRHyFormer(nn.Module):
         hash_bucket_size: int = 0,
         # Target-aware attention
         use_target_attention: bool = False,
+        din_attention_variant: str = 'basic',
+        use_din_query_pooling: bool = False,
+        target_match_gate_init: float = -3.0,
         # NS self-attention (feature crossing inside blocks)
         use_ns_self_attn: bool = False,
         # NS output fusion (fuse refined NS tokens into output)
@@ -1751,6 +1862,8 @@ class PCVRHyFormer(nn.Module):
         self.ns_tokenizer_type = ns_tokenizer_type
         self.hash_bucket_size = hash_bucket_size
         self.use_target_attention = use_target_attention
+        self.din_attention_variant = din_attention_variant
+        self.use_din_query_pooling = use_din_query_pooling
         self.use_temporal_bias = use_temporal_bias
         self.use_time_gap = use_time_gap
         self.user_dense_proj_dim = user_dense_dim
@@ -2001,10 +2114,22 @@ class PCVRHyFormer(nn.Module):
             num_queries=num_queries,
             num_sequences=self.num_sequences,
             hidden_mult=hidden_mult,
+            use_din_pooling=use_din_query_pooling,
+            dropout=dropout_rate,
         )
+        if use_din_query_pooling:
+            logging.info("DIN query pooling enabled: target-aware sequence pooling replaces mean pooling")
 
         # ================== Target-Aware Attention (optional) ==================
         if use_target_attention:
+            if din_attention_variant not in {'basic', 'strong'}:
+                raise ValueError(
+                    f"Unknown din_attention_variant={din_attention_variant}; "
+                    "expected 'basic' or 'strong'"
+                )
+            din_strong = din_attention_variant == 'strong'
+            din_hidden = d_model * 2 if din_strong else d_model
+            din_dropout = dropout_rate if din_strong else 0.0
             self.item_repr_mlp = nn.Sequential(
                 nn.Linear(2 * d_model, d_model),
                 nn.LayerNorm(d_model),
@@ -2014,7 +2139,12 @@ class PCVRHyFormer(nn.Module):
                 nn.LayerNorm(d_model),
             )
             self.target_attns = nn.ModuleList([
-                DINTargetAttention(d_model) for _ in self.seq_domains
+                DINTargetAttention(
+                    d_model,
+                    hidden_dim=din_hidden,
+                    dropout=din_dropout,
+                    enhanced=din_strong,
+                ) for _ in self.seq_domains
             ])
             target_match_dim = self.num_sequences * (6 * d_model + 3)
             self.target_match_mlp = nn.Sequential(
@@ -2024,9 +2154,12 @@ class PCVRHyFormer(nn.Module):
                 nn.Dropout(dropout_rate),
                 nn.Linear(d_model, d_model),
             )
-            self.target_match_gate_logit = nn.Parameter(torch.full((1,), -3.0))
+            self.target_match_gate_logit = nn.Parameter(
+                torch.full((1,), float(target_match_gate_init)))
             logging.info(f"TargetSeqMatchResidual: DIN + mean/last/dot, "
-                         f"{self.num_sequences} domains, dim={target_match_dim}")
+                         f"{self.num_sequences} domains, dim={target_match_dim}, "
+                         f"variant={din_attention_variant}, "
+                         f"gate_init={target_match_gate_init}")
 
         # MultiSeqHyFormerBlock stack
         self.blocks = nn.ModuleList([
@@ -2043,6 +2176,7 @@ class PCVRHyFormer(nn.Module):
                 causal=seq_causal,
                 rank_mixer_mode=rank_mixer_mode,
                 use_ns_self_attn=use_ns_self_attn,
+                seq_encoder_uses_target=(seq_encoder_type == 'din_mlp'),
             )
             for _ in range(num_hyformer_blocks)
         ])
@@ -2581,6 +2715,7 @@ class PCVRHyFormer(nn.Module):
         seq_masks_list: list,
         apply_dropout: bool = True,
         time_delta_list: Optional[List[torch.Tensor]] = None,
+        target_emb: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Runs the multi-sequence block stack with dropout and output projection.
 
@@ -2623,6 +2758,7 @@ class PCVRHyFormer(nn.Module):
                 seq_time_deltas=curr_time_deltas,
                 query_temporal_bias=self.temporal_bias,
                 seq_temporal_bias=self.seq_temporal_bias,
+                target_emb=target_emb,
             )
 
         # Output: concatenate all sequences' Q tokens then project via MLP
@@ -2698,6 +2834,7 @@ class PCVRHyFormer(nn.Module):
             q_tokens_list, ns_tokens, seq_tokens_list, seq_masks_list,
             apply_dropout=self.training,
             time_delta_list=time_delta_list,
+            target_emb=target_emb,
         )
 
         # 6.5. NS output fusion (optional)
@@ -2772,6 +2909,7 @@ class PCVRHyFormer(nn.Module):
             q_tokens_list, ns_tokens, seq_tokens_list, seq_masks_list,
             apply_dropout=False,
             time_delta_list=time_delta_list,
+            target_emb=target_emb,
         )
 
         if self.use_ns_output_fusion and ns_out is not None:
