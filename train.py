@@ -1,7 +1,7 @@
 """PCVRHyFormer training entry point (self-contained baseline).
 
 Usage:
-    python train.py [--num_epochs 10] [--batch_size 256] ...
+    python train.py [--num_epochs 8] [--batch_size 256] ...
 
 Environment variables (take precedence over CLI flags):
     TRAIN_DATA_PATH  Training data directory (*.parquet + schema.json)
@@ -88,9 +88,8 @@ def parse_args() -> argparse.Namespace:
                         help='Batch size for both training and validation')
     parser.add_argument('--lr', type=float, default=1e-4,
                         help='Learning rate for dense parameters (AdamW)')
-    parser.add_argument('--num_epochs', type=int, default=999,
-                        help='Maximum number of training epochs '
-                             '(typically terminated earlier by early stopping)')
+    parser.add_argument('--num_epochs', type=int, default=8,
+                        help='Maximum number of training epochs')
     parser.add_argument('--patience', type=int, default=5,
                         help='Early-stopping patience '
                              '(number of validations without improvement)')
@@ -99,7 +98,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--device', type=str,
                         default='cuda' if torch.cuda.is_available() else 'cpu',
                         help='Training device, e.g. cuda or cpu')
-    parser.add_argument('--precision', type=str, default='auto',
+    parser.add_argument('--precision', type=str, default='fp32',
                         choices=['auto', 'fp32', 'bf16'],
                         help='Training precision: auto enables bf16 autocast on '
                              'supported CUDA GPUs, bf16 requires bf16 autocast '
@@ -169,7 +168,7 @@ def parse_args() -> argparse.Namespace:
                         help='Enable sample-level hour/day/month sin/cos cycle features for row timestamps')
     parser.add_argument('--no_timestamp_cycles', dest='use_timestamp_cycles', action='store_false',
                         help='Disable sample-level timestamp sin/cos cycle features')
-    parser.add_argument('--use_timestamp_id_embeddings', action='store_true', default=True,
+    parser.add_argument('--use_timestamp_id_embeddings', action='store_true', default=False,
                         help='Enable sample-level hour/day/month categorical embeddings for row timestamps')
     parser.add_argument('--no_timestamp_id_embeddings', dest='use_timestamp_id_embeddings', action='store_false',
                         help='Disable sample-level timestamp categorical embeddings')

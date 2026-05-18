@@ -61,7 +61,7 @@ _FALLBACK_MODEL_CFG = {
     "num_time_buckets": NUM_TIME_BUCKETS,
     "seq_time_cycle_dim": SEQ_TIME_CYCLE_DIM,
     "timestamp_cycle_dim": 0,
-    "timestamp_id_dim": TIMESTAMP_ID_DIM,
+    "timestamp_id_dim": 0,
 
     # RankMixer / RoPE / embedding
     "rank_mixer_mode": "full",

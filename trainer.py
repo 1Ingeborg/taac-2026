@@ -67,7 +67,7 @@ class PCVRHyFormerRankingTrainer:
         label_smoothing: float = 0.0,
         weight_decay: float = 0.01,
         pairwise_lambda: float = 0.05,
-        precision: str = 'auto',
+        precision: str = 'fp32',
     ) -> None:
         self.model: nn.Module = model
         self.train_loader: DataLoader = train_loader

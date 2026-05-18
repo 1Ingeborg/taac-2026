@@ -1700,7 +1700,7 @@ class PCVRHyFormer(nn.Module):
         num_time_buckets: int = 65,
         seq_time_cycle_dim: int = 6,
         timestamp_cycle_dim: int = 0,
-        timestamp_id_dim: int = 3,
+        timestamp_id_dim: int = 0,
         rank_mixer_mode: str = 'full',
         use_rope: bool = False,
         rope_base: float = 10000.0,

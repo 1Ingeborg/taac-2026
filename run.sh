@@ -20,14 +20,13 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --use_ns_output_fusion \
     --use_temporal_bias \
     --use_time_gap \
-    --precision bf16 \
-    --lr_schedule cosine \
-    --warmup_steps 500 \
+    --precision fp32 \
+    --lr_schedule none \
+    --warmup_steps 0 \
     --ema_decay 0.999 \
     --label_smoothing 0.01 \
     --weight_decay 0.02 \
-    --loss_type bce_pairwise \
-    --pairwise_lambda 0.05 \
+    --loss_type bce \
     "$@"
 
 # ---- Alternative config: GroupNSTokenizer driven by ns_groups.json ----
