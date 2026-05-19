@@ -132,7 +132,6 @@ BUCKET_BOUNDARIES = np.array([
 NUM_TIME_BUCKETS = len(BUCKET_BOUNDARIES) + 1
 
 SEQ_TIME_CYCLE_DIM = 6
-TIMESTAMP_ID_DIM = 3
 SECONDS_PER_HOUR = 60 * 60
 SECONDS_PER_DAY = 24 * SECONDS_PER_HOUR
 CHINA_TZ_OFFSET_SECONDS = 8 * SECONDS_PER_HOUR
@@ -579,83 +578,12 @@ class PCVRParquetDataset(IterableDataset):
         out[:, :, 5] = np.cos(month_angle)
         out[~valid] = 0.0
 
-    def _fill_timestamp_time_cycle(
-        self,
-        out: "npt.NDArray[np.float32]",
-        timestamps: "npt.NDArray[np.int64]",
-    ) -> None:
-        """Fill sample-level hour/day/month cycle features from row timestamps."""
-        out[:] = 0.0
-        valid = timestamps > 0
-        if not valid.any():
-            return
-
-        local_ts = timestamps + CHINA_TZ_OFFSET_SECONDS
-        second_of_hour = local_ts % SECONDS_PER_HOUR
-        second_of_day = local_ts % SECONDS_PER_DAY
-        local_dt = local_ts.astype('datetime64[s]')
-        month_start = local_dt.astype('datetime64[M]').astype('datetime64[s]')
-        next_month_start = (
-            local_dt.astype('datetime64[M]') + np.timedelta64(1, 'M')
-        ).astype('datetime64[s]')
-        second_of_month = (
-            local_dt - month_start
-        ).astype('timedelta64[s]').astype(np.float32)
-        seconds_per_month = (
-            next_month_start - month_start
-        ).astype('timedelta64[s]').astype(np.float32)
-
-        hour_angle = (2.0 * np.pi * second_of_hour.astype(np.float32)) / float(SECONDS_PER_HOUR)
-        day_angle = (2.0 * np.pi * second_of_day.astype(np.float32)) / float(SECONDS_PER_DAY)
-        month_angle = (2.0 * np.pi * second_of_month) / seconds_per_month
-
-        out[:, 0] = np.sin(hour_angle)
-        out[:, 1] = np.cos(hour_angle)
-        out[:, 2] = np.sin(day_angle)
-        out[:, 3] = np.cos(day_angle)
-        out[:, 4] = np.sin(month_angle)
-        out[:, 5] = np.cos(month_angle)
-        out[~valid] = 0.0
-
-    def _fill_timestamp_ids(
-        self,
-        out: "npt.NDArray[np.int64]",
-        timestamps: "npt.NDArray[np.int64]",
-    ) -> None:
-        """Fill sample-level hour/day/month categorical ids from row timestamps."""
-        out[:] = 0
-        valid = timestamps > 0
-        if not valid.any():
-            return
-
-        local_ts = timestamps + CHINA_TZ_OFFSET_SECONDS
-        second_of_day = local_ts % SECONDS_PER_DAY
-        local_dt = local_ts.astype('datetime64[s]')
-        local_day = local_dt.astype('datetime64[D]')
-        local_month = local_dt.astype('datetime64[M]')
-        month_start_day = local_month.astype('datetime64[D]')
-
-        hour_id = (second_of_day // SECONDS_PER_HOUR).astype(np.int64) + 1
-        day_id = (
-            local_day - month_start_day
-        ).astype('timedelta64[D]').astype(np.int64) + 1
-        month_id = (local_month.astype(np.int64) % 12) + 1
-
-        out[:, 0] = hour_id
-        out[:, 1] = day_id
-        out[:, 2] = month_id
-        out[~valid] = 0
-
     def _convert_batch(self, batch: "pa.RecordBatch") -> Dict[str, Any]:
         """Convert an Arrow RecordBatch into a training-ready dict of tensors."""
         B = batch.num_rows
 
         # ---- meta ----
         timestamps = batch.column(self._col_idx['timestamp']).to_numpy().astype(np.int64)
-        timestamp_cycle = np.zeros((B, SEQ_TIME_CYCLE_DIM), dtype=np.float32)
-        self._fill_timestamp_time_cycle(timestamp_cycle, timestamps)
-        timestamp_ids = np.zeros((B, TIMESTAMP_ID_DIM), dtype=np.int64)
-        self._fill_timestamp_ids(timestamp_ids, timestamps)
         if self.is_training:
             labels = (batch.column(self._col_idx['label_type']).fill_null(0)
                       .to_numpy(zero_copy_only=False).astype(np.int64) == 2).astype(np.int64)
@@ -715,8 +643,6 @@ class PCVRParquetDataset(IterableDataset):
             'item_dense_feats': torch.zeros(B, 0, dtype=torch.float32),
             'label': torch.from_numpy(labels),
             'timestamp': torch.from_numpy(timestamps),
-            'timestamp_cycle': torch.from_numpy(timestamp_cycle),
-            'timestamp_ids': torch.from_numpy(timestamp_ids),
             'user_id': user_ids,
             '_seq_domains': self.seq_domains,
         }

@@ -527,8 +527,6 @@ class PCVRHyFormerRankingTrainer:
             item_int_feats=device_batch['item_int_feats'],
             user_dense_feats=device_batch['user_dense_feats'],
             item_dense_feats=device_batch['item_dense_feats'],
-            timestamp_ids=device_batch['timestamp_ids'],
-            timestamp_cycles=device_batch['timestamp_cycle'],
             seq_data=seq_data,
             seq_lens=seq_lens,
             seq_time_buckets=seq_time_buckets,

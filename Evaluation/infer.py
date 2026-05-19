@@ -27,7 +27,6 @@ from dataset import (
     PCVRParquetDataset,
     NUM_TIME_BUCKETS,
     SEQ_TIME_CYCLE_DIM,
-    TIMESTAMP_ID_DIM,
 )
 from model import PCVRHyFormer, ModelInput
 
@@ -60,8 +59,6 @@ _FALLBACK_MODEL_CFG = {
     # Time features
     "num_time_buckets": NUM_TIME_BUCKETS,
     "seq_time_cycle_dim": SEQ_TIME_CYCLE_DIM,
-    "timestamp_cycle_dim": 0,
-    "timestamp_id_dim": TIMESTAMP_ID_DIM,
 
     # RankMixer / RoPE / embedding
     "rank_mixer_mode": "full",
@@ -183,8 +180,6 @@ def resolve_model_cfg(train_config: Dict[str, Any]) -> Dict[str, Any]:
     Special handling:
     - num_time_buckets can be derived from use_time_buckets.
     - seq_time_cycle_dim can be derived from use_seq_time_cycles.
-    - timestamp_cycle_dim can be derived from use_timestamp_cycles.
-    - timestamp_id_dim can be derived from use_timestamp_id_embeddings.
     """
     cfg: Dict[str, Any] = {}
 
@@ -213,24 +208,6 @@ def resolve_model_cfg(train_config: Dict[str, Any]) -> Dict[str, Any]:
                     "train_config missing both 'seq_time_cycle_dim' and "
                     f"'use_seq_time_cycles', using fallback = {cfg[key]}"
                 )
-            continue
-
-        if key == "timestamp_cycle_dim":
-            if "timestamp_cycle_dim" in train_config:
-                cfg[key] = train_config["timestamp_cycle_dim"]
-            elif "use_timestamp_cycles" in train_config:
-                cfg[key] = SEQ_TIME_CYCLE_DIM if train_config["use_timestamp_cycles"] else 0
-            else:
-                cfg[key] = _FALLBACK_MODEL_CFG[key]
-            continue
-
-        if key == "timestamp_id_dim":
-            if "timestamp_id_dim" in train_config:
-                cfg[key] = train_config["timestamp_id_dim"]
-            elif "use_timestamp_id_embeddings" in train_config:
-                cfg[key] = TIMESTAMP_ID_DIM if train_config["use_timestamp_id_embeddings"] else 0
-            else:
-                cfg[key] = _FALLBACK_MODEL_CFG[key]
             continue
 
         if key in train_config:
@@ -403,8 +380,6 @@ def _batch_to_model_input(
         item_int_feats=device_batch["item_int_feats"],
         user_dense_feats=device_batch["user_dense_feats"],
         item_dense_feats=device_batch["item_dense_feats"],
-        timestamp_ids=device_batch["timestamp_ids"],
-        timestamp_cycles=device_batch["timestamp_cycle"],
         seq_data=seq_data,
         seq_lens=seq_lens,
         seq_time_buckets=seq_time_buckets,
