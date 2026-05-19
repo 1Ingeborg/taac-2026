@@ -21,6 +21,7 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --use_temporal_bias \
     --use_time_gap \
     --precision bf16 \
+    --negative_id_bucket shared_anomaly \
     --lr_schedule cosine \
     --warmup_steps 500 \
     --ema_decay 0.999 \
