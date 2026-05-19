@@ -550,7 +550,7 @@ class MultiSeqQueryGenerator(nn.Module):
 
     Generates Q tokens independently for each sequence:
     For each sequence i:
-        GlobalInfo_i = Concat(TargetEmb, F1..FM, MeanPool(Seq_i))
+        GlobalInfo_i = Concat(TargetEmb, F1..FM, Pool(Seq_i))
         Q_i = [FFN_{i,1}(GlobalInfo_i), ..., FFN_{i,N}(GlobalInfo_i)]
     """
 
@@ -561,16 +561,33 @@ class MultiSeqQueryGenerator(nn.Module):
         num_queries: int,
         num_sequences: int,
         hidden_mult: int = 4,
+        query_pooling_mode: str = 'mean',
     ) -> None:
         super().__init__()
+        if query_pooling_mode not in {'mean', 'target_attention'}:
+            raise ValueError(
+                "query_pooling_mode must be one of {'mean', 'target_attention'}, "
+                f"got {query_pooling_mode!r}"
+            )
         self.num_queries = num_queries
         self.num_sequences = num_sequences
         self.d_model = d_model
+        self.query_pooling_mode = query_pooling_mode
 
         global_info_dim = (num_ns + 2) * d_model
 
         # LayerNorm on global_info to prevent gradient explosion from large-dim concat
         self.global_info_norm = nn.LayerNorm(global_info_dim)
+
+        if query_pooling_mode == 'target_attention':
+            self.seq_poolers = nn.ModuleList([
+                nn.Sequential(
+                    nn.Linear(4 * d_model, d_model),
+                    nn.SiLU(),
+                    nn.Linear(d_model, 1),
+                )
+                for _ in range(num_sequences)
+            ])
 
         # Each sequence has N independent FFNs
         self.query_ffns_per_seq = nn.ModuleList([
@@ -610,12 +627,32 @@ class MultiSeqQueryGenerator(nn.Module):
 
         q_tokens_list = []
         for i in range(self.num_sequences):
-            # MeanPool(Seq_i)
+            # Pool(Seq_i)
             valid_mask = ~seq_padding_masks[i]  # True = valid
-            valid_mask_expanded = valid_mask.unsqueeze(-1).float()  # (B, L_i, 1)
+            valid_mask_expanded = valid_mask.unsqueeze(-1).to(dtype=seq_tokens_list[i].dtype)  # (B, L_i, 1)
             seq_sum = (seq_tokens_list[i] * valid_mask_expanded).sum(dim=1)  # (B, D)
             seq_count = valid_mask_expanded.sum(dim=1).clamp(min=1)  # (B, 1)
-            seq_pooled = seq_sum / seq_count  # (B, D)
+            seq_mean = seq_sum / seq_count  # (B, D)
+
+            if self.query_pooling_mode == 'target_attention':
+                seq_tokens = seq_tokens_list[i]
+                target_expanded = target_emb.unsqueeze(1).expand(-1, seq_tokens.shape[1], -1)
+                pool_input = torch.cat(
+                    [
+                        target_expanded,
+                        seq_tokens,
+                        target_expanded * seq_tokens,
+                        target_expanded - seq_tokens,
+                    ],
+                    dim=-1,
+                )
+                scores = self.seq_poolers[i](pool_input).squeeze(-1)
+                scores = scores.masked_fill(seq_padding_masks[i], -1e9)
+                weights = F.softmax(scores, dim=-1)
+                weights = weights * valid_mask.to(dtype=weights.dtype)
+                seq_pooled = (seq_tokens * weights.unsqueeze(-1)).sum(dim=1)
+            else:
+                seq_pooled = seq_mean
 
             # GlobalInfo_i = Concat(target_emb, NS_flat, seq_pooled_i)
             global_info = torch.cat([target_emb, ns_flat, seq_pooled], dim=-1)
@@ -1694,6 +1731,7 @@ class PCVRHyFormer(nn.Module):
         seq_encoder_type: str = 'transformer',
         hidden_mult: int = 4,
         dropout_rate: float = 0.01,
+        query_pooling_mode: str = 'mean',
         seq_top_k: int = 50,
         seq_causal: bool = False,
         action_num: int = 1,
@@ -1738,6 +1776,7 @@ class PCVRHyFormer(nn.Module):
         self.emb_dim = emb_dim
         self.action_num = action_num
         self.num_queries = num_queries
+        self.query_pooling_mode = query_pooling_mode
         self.seq_domains = sorted(seq_vocab_sizes.keys())  # deterministic order
         self.num_sequences = len(self.seq_domains)
         self.num_time_buckets = num_time_buckets
@@ -2001,6 +2040,7 @@ class PCVRHyFormer(nn.Module):
             num_queries=num_queries,
             num_sequences=self.num_sequences,
             hidden_mult=hidden_mult,
+            query_pooling_mode=query_pooling_mode,
         )
 
         # ================== Target-Aware Attention (optional) ==================

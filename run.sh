@@ -8,6 +8,7 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --user_ns_tokens 3 \
     --item_ns_tokens 4 \
     --num_queries 2 \
+    --query_pooling_mode target_attention \
     --ns_groups_json "" \
     --emb_skip_threshold 1000000 \
     --hash_bucket_size 100000 \

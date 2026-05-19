@@ -143,6 +143,11 @@ def parse_args() -> argparse.Namespace:
                              '(only this variant consumes --seq_top_k / --seq_causal)')
     parser.add_argument('--hidden_mult', type=int, default=4,
                         help='FFN inner-dim multiplier relative to d_model')
+    parser.add_argument('--query_pooling_mode', type=str, default='target_attention',
+                        choices=['mean', 'target_attention'],
+                        help='Pooling used before query-token generation: '
+                             'mean keeps the legacy masked average; '
+                             'target_attention learns candidate-aware sequence pooling')
     parser.add_argument('--dropout_rate', type=float, default=0.01,
                         help='Dropout rate for the backbone '
                              '(seq id-embedding dropout is twice this value)')
@@ -421,6 +426,7 @@ def main() -> None:
         "num_heads": args.num_heads,
         "seq_encoder_type": args.seq_encoder_type,
         "hidden_mult": args.hidden_mult,
+        "query_pooling_mode": args.query_pooling_mode,
         "dropout_rate": args.dropout_rate,
         "seq_top_k": args.seq_top_k,
         "seq_causal": args.seq_causal,

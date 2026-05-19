@@ -52,6 +52,7 @@ _FALLBACK_MODEL_CFG = {
     "num_heads": 4,
     "seq_encoder_type": "transformer",
     "hidden_mult": 4,
+    "query_pooling_mode": "mean",
     "dropout_rate": 0.01,
     "seq_top_k": 50,
     "seq_causal": False,
