@@ -136,6 +136,7 @@ TIMESTAMP_ID_DIM = 3
 SECONDS_PER_HOUR = 60 * 60
 SECONDS_PER_DAY = 24 * SECONDS_PER_HOUR
 CHINA_TZ_OFFSET_SECONDS = 8 * SECONDS_PER_HOUR
+NEGATIVE_ID_BUCKET_MODES = {'padding', 'shared_anomaly', 'separate_anomaly'}
 
 
 class PCVRParquetDataset(IterableDataset):
@@ -161,6 +162,7 @@ class PCVRParquetDataset(IterableDataset):
         row_group_range: Optional[Tuple[int, int]] = None,
         clip_vocab: bool = True,
         is_training: bool = True,
+        negative_id_bucket: str = 'padding',
     ) -> None:
         """
         Args:
@@ -179,8 +181,17 @@ class PCVRParquetDataset(IterableDataset):
                 anomaly bucket; if False, raise.
             is_training: if True, derive ``label`` from ``label_type == 2``;
                 if False, return an all-zeros label column.
+            negative_id_bucket: how to encode negative categorical ids:
+                ``padding`` maps them to 0; ``shared_anomaly`` maps them to the
+                same slot as ids >= vocab_size; ``separate_anomaly`` maps them
+                to an extra slot after the positive anomaly bucket.
         """
         super().__init__()
+        if negative_id_bucket not in NEGATIVE_ID_BUCKET_MODES:
+            raise ValueError(
+                f"negative_id_bucket must be one of "
+                f"{sorted(NEGATIVE_ID_BUCKET_MODES)}, got {negative_id_bucket!r}")
+        self.negative_id_bucket = negative_id_bucket
 
         # Accept either a directory or a single file path.
         if os.path.isdir(parquet_path):
@@ -282,7 +293,13 @@ class PCVRParquetDataset(IterableDataset):
         logging.info(
             f"PCVRParquetDataset: {self.num_rows} rows from "
             f"{len(self._parquet_files)} file(s), batch_size={batch_size}, "
-            f"buffer_batches={buffer_batches}, shuffle={shuffle}")
+            f"buffer_batches={buffer_batches}, shuffle={shuffle}, "
+            f"negative_id_bucket={negative_id_bucket}")
+
+    def _model_vocab_size(self, vocab_size: int) -> int:
+        if self.negative_id_bucket == 'separate_anomaly' and vocab_size > 0:
+            return vocab_size + 1
+        return vocab_size
 
     def _load_schema(self, schema_path: str, seq_max_lens: Dict[str, int]) -> None:
         """Populate per-group schema information from ``schema_path``."""
@@ -293,17 +310,21 @@ class PCVRParquetDataset(IterableDataset):
         self._user_int_cols: List[List[int]] = raw['user_int']
         self.user_int_schema: FeatureSchema = FeatureSchema()
         self.user_int_vocab_sizes: List[int] = []
+        self.user_int_model_vocab_sizes: List[int] = []
         for fid, vs, dim in self._user_int_cols:
             self.user_int_schema.add(fid, dim)
             self.user_int_vocab_sizes.extend([vs] * dim)
+            self.user_int_model_vocab_sizes.extend([self._model_vocab_size(vs)] * dim)
 
         # ---- item_int ----
         self._item_int_cols: List[List[int]] = raw['item_int']
         self.item_int_schema: FeatureSchema = FeatureSchema()
         self.item_int_vocab_sizes: List[int] = []
+        self.item_int_model_vocab_sizes: List[int] = []
         for fid, vs, dim in self._item_int_cols:
             self.item_int_schema.add(fid, dim)
             self.item_int_vocab_sizes.extend([vs] * dim)
+            self.item_int_model_vocab_sizes.extend([self._model_vocab_size(vs)] * dim)
 
         # ---- user_dense: [[fid, dim], ...] ----
         self._user_dense_cols: List[List[int]] = raw['user_dense']
@@ -320,6 +341,7 @@ class PCVRParquetDataset(IterableDataset):
         self.seq_feature_ids: Dict[str, List[int]] = {}
         self.seq_vocab_sizes: Dict[str, Dict[int, int]] = {}
         self.seq_domain_vocab_sizes: Dict[str, List[int]] = {}
+        self.seq_domain_model_vocab_sizes: Dict[str, List[int]] = {}
         self.ts_fids: Dict[str, Optional[int]] = {}
         self.sideinfo_fids: Dict[str, List[int]] = {}
         self._seq_prefix: Dict[str, str] = {}
@@ -339,6 +361,10 @@ class PCVRParquetDataset(IterableDataset):
             self.sideinfo_fids[domain] = sideinfo
             self.seq_domain_vocab_sizes[domain] = [
                 self.seq_vocab_sizes[domain][fid] for fid in sideinfo
+            ]
+            self.seq_domain_model_vocab_sizes[domain] = [
+                self._model_vocab_size(self.seq_vocab_sizes[domain][fid])
+                for fid in sideinfo
             ]
 
             # max_len: from seq_max_lens arg; unspecified domains fall back to 256.
@@ -407,8 +433,11 @@ class PCVRParquetDataset(IterableDataset):
         arr: "npt.NDArray[np.int64]",
         vocab_size: int,
     ) -> None:
-        """Record out-of-bound positive ids without printing to the console."""
-        oob_mask = arr >= vocab_size
+        """Record anomaly ids without printing to the console."""
+        if self.negative_id_bucket == 'padding':
+            oob_mask = arr >= vocab_size
+        else:
+            oob_mask = (arr < 0) | (arr >= vocab_size)
         if not oob_mask.any():
             return
         key = (group, col_idx)
@@ -441,23 +470,35 @@ class PCVRParquetDataset(IterableDataset):
         """Encode categorical ids in-place.
 
         Encoding layout:
-          - 0: padding / missing / non-positive ids
+          - 0: padding / missing
           - 1..vocab_size-1: valid raw ids kept unchanged
-          - vocab_size: shared anomaly bucket for positive ids outside schema vocab
+          - vocab_size: shared anomaly bucket for ids outside schema vocab
+          - vocab_size+1: negative-id anomaly bucket, only in separate mode
 
-        ``nn.Embedding(vocab_size + 1, ..., padding_idx=0)`` already has slots
-        ``0..vocab_size``, so this preserves the model parameter shape while
-        separating anomalies from padding without remapping normal ids.
+        Model embedding sizes are built from ``*_model_vocab_sizes`` so the
+        separate negative bucket has an addressable slot.
         """
         if vocab_size <= 0:
             arr[:] = 0
             return
 
+        if self.negative_id_bucket == 'padding':
+            oob_mask = arr >= vocab_size
+            self._record_oob(group, col_idx, arr, vocab_size)
+            arr[arr <= 0] = 0
+            arr[oob_mask] = vocab_size
+            return
+
+        neg_mask = arr < 0
         oob_mask = arr >= vocab_size
         self._record_oob(group, col_idx, arr, vocab_size)
 
-        arr[arr <= 0] = 0
+        arr[arr == 0] = 0
         arr[oob_mask] = vocab_size
+        if self.negative_id_bucket == 'shared_anomaly':
+            arr[neg_mask] = vocab_size
+        else:
+            arr[neg_mask] = vocab_size + 1
 
     def dump_oob_stats(self, path: Optional[str] = None) -> None:
         """Dump out-of-bound statistics to a file if ``path`` is provided,
@@ -489,8 +530,8 @@ class PCVRParquetDataset(IterableDataset):
     ) -> Tuple["npt.NDArray[np.int64]", "npt.NDArray[np.int64]"]:
         """Pad an Arrow ``ListArray`` of ints to shape ``[B, max_len]``.
 
-        Values <= 0 are mapped to 0 (padding). Note: the raw data contains -1
-        (missing); currently treated the same way as 0 (padding).
+        Zero values are kept as padding. Negative values are preserved here so
+        `_encode_vocab_ids` can map them according to ``negative_id_bucket``.
 
         Returns:
             A tuple ``(padded, lengths)`` where ``padded`` has shape
@@ -511,7 +552,6 @@ class PCVRParquetDataset(IterableDataset):
             padded[i, :use_len] = values[start:start + use_len]
             lengths[i] = use_len
 
-        padded[padded <= 0] = 0
         return padded, lengths
 
     # Backwards-compatible alias kept for bench_raw_dataset.py and other
@@ -664,10 +704,10 @@ class PCVRParquetDataset(IterableDataset):
         user_ids = batch.column(self._col_idx['user_id']).to_pylist()
 
         # ---- user_int: write into pre-allocated buffer ----
-        # Note: null -> 0 (via fill_null), -1 -> 0; missing values are treated
-        # the same as padding. Positive ids outside the schema vocab are mapped
-        # to the feature's final embedding slot, while valid positive ids are
-        # kept unchanged.
+        # Note: null -> 0 (via fill_null). Negative ids are handled according
+        # to ``negative_id_bucket``. Positive ids outside the schema vocab are
+        # mapped to the feature's final positive anomaly slot, while valid
+        # positive ids are kept unchanged.
         # Features with vs==0 have no vocab information and are forced to 0 on
         # the dataset side so that the model's 1-slot Embedding (created for
         # vs=0) is never indexed out of range.
@@ -751,9 +791,6 @@ class PCVRParquetDataset(IterableDataset):
                     if ul > lengths[i]:
                         lengths[i] = ul
 
-            # Values <= 0 -> 0.
-            out[out <= 0] = 0
-
             # Encode each feature by vocab_size. vs==0 means no vocab info;
             # force the whole slice to 0 so that the model's 1-slot Embedding
             # is never indexed out of range.
@@ -823,6 +860,7 @@ def get_pcvr_data(
     seed: int = 42,
     clip_vocab: bool = True,
     seq_max_lens: Optional[Dict[str, int]] = None,
+    negative_id_bucket: str = 'padding',
     **kwargs: Any,
 ) -> Tuple[DataLoader, DataLoader, PCVRParquetDataset]:
     """Create train / valid DataLoaders from raw multi-column Parquet files.
@@ -871,6 +909,7 @@ def get_pcvr_data(
         buffer_batches=buffer_batches,
         row_group_range=(0, n_train_rgs),
         clip_vocab=clip_vocab,
+        negative_id_bucket=negative_id_bucket,
     )
 
     use_cuda = torch.cuda.is_available()
@@ -893,6 +932,7 @@ def get_pcvr_data(
         buffer_batches=0,
         row_group_range=(n_train_rgs, total_rgs),
         clip_vocab=clip_vocab,
+        negative_id_bucket=negative_id_bucket,
     )
     valid_loader = DataLoader(
         valid_dataset, batch_size=None,

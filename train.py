@@ -113,7 +113,7 @@ def parse_args() -> argparse.Namespace:
                         help='Shuffle buffer size, in units of batches. '
                              'Lower values reduce memory usage.')
     parser.add_argument('--train_ratio', type=float, default=1.0,
-                        help='Fraction of training Row Groups to use (takes the first N%)')
+                        help='Fraction of training Row Groups to use (takes the first N%%)')
     parser.add_argument('--valid_ratio', type=float, default=0.1,
                         help='Fraction of all Row Groups used for validation (takes the tail)')
     parser.add_argument('--eval_every_n_steps', type=int, default=0,
@@ -122,6 +122,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--seq_max_lens', type=str,
                         default='seq_a:256,seq_b:256,seq_c:512,seq_d:512',
                         help='Per-domain sequence truncation, format: seq_d:256,seq_c:128')
+    parser.add_argument('--negative_id_bucket', type=str, default='padding',
+                        choices=['padding', 'shared_anomaly', 'separate_anomaly'],
+                        help='How to encode negative categorical ids: '
+                             'padding = map to 0, '
+                             'shared_anomaly = map to the same bucket as ids >= vocab_size, '
+                             'separate_anomaly = map to an extra bucket after the OOB bucket')
 
     # Model hyperparameters.
     parser.add_argument('--d_model', type=int, default=64,
@@ -379,6 +385,7 @@ def main() -> None:
         buffer_batches=args.buffer_batches,
         seed=args.seed,
         seq_max_lens=seq_max_lens,
+        negative_id_bucket=args.negative_id_bucket,
     )
 
     # ---- NS groups ----
@@ -399,16 +406,16 @@ def main() -> None:
 
     # ---- Build model ----
     user_int_feature_specs = build_feature_specs(
-        pcvr_dataset.user_int_schema, pcvr_dataset.user_int_vocab_sizes)
+        pcvr_dataset.user_int_schema, pcvr_dataset.user_int_model_vocab_sizes)
     item_int_feature_specs = build_feature_specs(
-        pcvr_dataset.item_int_schema, pcvr_dataset.item_int_vocab_sizes)
+        pcvr_dataset.item_int_schema, pcvr_dataset.item_int_model_vocab_sizes)
 
     model_args = {
         "user_int_feature_specs": user_int_feature_specs,
         "item_int_feature_specs": item_int_feature_specs,
         "user_dense_dim": pcvr_dataset.user_dense_schema.total_dim,
         "item_dense_dim": pcvr_dataset.item_dense_schema.total_dim,
-        "seq_vocab_sizes": pcvr_dataset.seq_domain_vocab_sizes,
+        "seq_vocab_sizes": pcvr_dataset.seq_domain_model_vocab_sizes,
         "user_ns_groups": user_ns_groups,
         "item_ns_groups": item_ns_groups,
         "user_int_feature_ids": pcvr_dataset.user_int_schema.feature_ids,
@@ -450,7 +457,7 @@ def main() -> None:
         "user_sparse_dense_pair_specs": build_user_sparse_dense_pair_specs(
             pcvr_dataset.user_int_schema,
             pcvr_dataset.user_dense_schema,
-            pcvr_dataset.user_int_vocab_sizes,
+            pcvr_dataset.user_int_model_vocab_sizes,
         ),
     }
 

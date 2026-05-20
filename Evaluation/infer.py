@@ -289,17 +289,17 @@ def build_model(
 
     user_int_feature_specs = build_feature_specs(
         dataset.user_int_schema,
-        dataset.user_int_vocab_sizes,
+        dataset.user_int_model_vocab_sizes,
     )
     item_int_feature_specs = build_feature_specs(
         dataset.item_int_schema,
-        dataset.item_int_vocab_sizes,
+        dataset.item_int_model_vocab_sizes,
     )
 
     user_sparse_dense_pair_specs = build_user_sparse_dense_pair_specs(
         dataset.user_int_schema,
         dataset.user_dense_schema,
-        dataset.user_int_vocab_sizes,
+        dataset.user_int_model_vocab_sizes,
     )
 
     logging.info(f"Using user_sparse_dense_pair_specs: {user_sparse_dense_pair_specs}")
@@ -310,7 +310,7 @@ def build_model(
         item_int_feature_specs=item_int_feature_specs,
         user_dense_dim=dataset.user_dense_schema.total_dim,
         item_dense_dim=dataset.item_dense_schema.total_dim,
-        seq_vocab_sizes=dataset.seq_domain_vocab_sizes,
+        seq_vocab_sizes=dataset.seq_domain_model_vocab_sizes,
         user_ns_groups=user_ns_groups,
         item_ns_groups=item_ns_groups,
         user_int_feature_ids=dataset.user_int_schema.feature_ids,
@@ -452,6 +452,7 @@ def main() -> None:
         shuffle=False,
         buffer_batches=0,
         is_training=False,
+        negative_id_bucket=train_config.get("negative_id_bucket", "padding"),
     )
 
     logging.info(f"Total test samples: {test_dataset.num_rows}")
