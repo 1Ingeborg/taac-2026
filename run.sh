@@ -18,7 +18,6 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --use_se_net \
     --use_ns_self_attn \
     --use_ns_output_fusion \
-    --use_temporal_bias \
     --use_time_gap \
     --precision bf16 \
     --lr_schedule cosine \

@@ -86,11 +86,10 @@ _FALLBACK_MODEL_CFG = {
     # Hash embedding
     "hash_bucket_size": 100000,
 
-    # Target-aware attention / NS / temporal switches
+    # Target-aware attention / NS switches
     "use_target_attention": True,
     "use_ns_self_attn": False,
     "use_ns_output_fusion": False,
-    "use_temporal_bias": False,
     "use_time_gap": False,
 }
 

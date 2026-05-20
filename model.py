@@ -266,7 +266,6 @@ class RoPEMultiheadAttention(nn.Module):
         q_rope_cos: Optional[torch.Tensor] = None,
         q_rope_sin: Optional[torch.Tensor] = None,
         need_weights: bool = False,
-        temporal_bias: Optional[torch.Tensor] = None,
     ) -> tuple:
         """Computes multi-head attention with optional RoPE.
 
@@ -283,8 +282,6 @@ class RoPEMultiheadAttention(nn.Module):
                 RoPE for cross-attention with gathered positions.
             q_rope_sin: Same shape as q_rope_cos.
             need_weights: Compatibility parameter, not used.
-            temporal_bias: (B, num_heads, 1, Lk) or (B, num_heads, Lq, Lk),
-                additive bias from TemporalBias.
 
         Returns:
             Tuple of (output, None).
@@ -314,42 +311,19 @@ class RoPEMultiheadAttention(nn.Module):
                 Q = apply_rope_to_tensor(Q, q_cos, q_sin)
 
         # 4. Convert key_padding_mask to SDPA format
-        # When temporal_bias is present, use float mask to allow additive bias.
-        use_float_mask = temporal_bias is not None
         sdpa_attn_mask = None
 
         if key_padding_mask is not None:
-            if use_float_mask:
-                # Float mask: 0 = attend, -inf = mask out
-                float_mask = torch.zeros(B, 1, 1, Lk, device=query.device, dtype=query.dtype)
-                float_mask.masked_fill_(key_padding_mask.unsqueeze(1).unsqueeze(2), float('-inf'))
-                sdpa_attn_mask = float_mask.expand(B, self.num_heads, Lq, Lk)
-            else:
-                sdpa_attn_mask = ~key_padding_mask.unsqueeze(1).unsqueeze(2)
-                sdpa_attn_mask = sdpa_attn_mask.expand(B, self.num_heads, Lq, Lk)
+            sdpa_attn_mask = ~key_padding_mask.unsqueeze(1).unsqueeze(2)
+            sdpa_attn_mask = sdpa_attn_mask.expand(B, self.num_heads, Lq, Lk)
 
         if attn_mask is not None:
             bool_attn = (attn_mask == 0)
             bool_attn = bool_attn.unsqueeze(0).unsqueeze(0).expand(B, self.num_heads, Lq, Lk)
-            if use_float_mask:
-                float_attn = torch.zeros(B, self.num_heads, Lq, Lk, device=query.device, dtype=query.dtype)
-                float_attn.masked_fill_(~bool_attn, float('-inf'))
-                if sdpa_attn_mask is not None:
-                    sdpa_attn_mask = sdpa_attn_mask + float_attn
-                else:
-                    sdpa_attn_mask = float_attn
-            else:
-                if sdpa_attn_mask is not None:
-                    sdpa_attn_mask = sdpa_attn_mask & bool_attn
-                else:
-                    sdpa_attn_mask = bool_attn
-
-        # Add temporal bias (additive, per-head decay)
-        if temporal_bias is not None:
             if sdpa_attn_mask is not None:
-                sdpa_attn_mask = sdpa_attn_mask + temporal_bias.expand(B, self.num_heads, Lq, Lk)
+                sdpa_attn_mask = sdpa_attn_mask & bool_attn
             else:
-                sdpa_attn_mask = temporal_bias.expand(B, self.num_heads, Lq, Lk)
+                sdpa_attn_mask = bool_attn
 
         # 5. Scaled Dot-Product Attention
         dropout_p = self.dropout if self.training else 0.0
@@ -406,7 +380,6 @@ class CrossAttention(nn.Module):
         key_padding_mask: Optional[torch.Tensor] = None,
         rope_cos: Optional[torch.Tensor] = None,
         rope_sin: Optional[torch.Tensor] = None,
-        temporal_bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Computes cross-attention between query tokens and sequence tokens.
 
@@ -416,7 +389,6 @@ class CrossAttention(nn.Module):
             key_padding_mask: (B, L), True indicates padding positions.
             rope_cos: (1, L, head_dim), KV-side RoPE cosine values.
             rope_sin: (1, L, head_dim), KV-side RoPE sine values.
-            temporal_bias: (B, num_heads, 1, Lk), additive time-decay bias.
 
         Returns:
             Output tensor of shape (B, Nq, D).
@@ -434,7 +406,6 @@ class CrossAttention(nn.Module):
             key_padding_mask=key_padding_mask,
             rope_cos=rope_cos,
             rope_sin=rope_sin,
-            temporal_bias=temporal_bias,
         )
 
         out = residual + out
@@ -717,7 +688,6 @@ class TransformerEncoder(nn.Module):
         rope_cos: Optional[torch.Tensor] = None,
         rope_sin: Optional[torch.Tensor] = None,
         time_delta: Optional[torch.Tensor] = None,
-        temporal_bias_module: Optional[nn.Module] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
         """Applies one Transformer encoder layer.
 
@@ -727,8 +697,6 @@ class TransformerEncoder(nn.Module):
             rope_cos: (1, L, head_dim), RoPE cosine values.
             rope_sin: (1, L, head_dim), RoPE sine values.
             time_delta: (B, L), log1p(dt_hours) recency per sequence token.
-            temporal_bias_module: Module that maps pairwise time distances to
-                an additive attention bias.
 
         Returns:
             Tuple of (output tensor of shape (B, L, D), key_padding_mask,
@@ -737,10 +705,6 @@ class TransformerEncoder(nn.Module):
         # Self-Attention (Pre-LN) with RoPE
         residual = x
         x = self.norm1(x)
-        temporal_bias = None
-        if temporal_bias_module is not None and time_delta is not None:
-            pairwise_delta = pairwise_log_time_delta(time_delta, time_delta)
-            temporal_bias = temporal_bias_module(pairwise_delta)
         x, _ = self.self_attn(
             query=x,
             key=x,
@@ -748,7 +712,6 @@ class TransformerEncoder(nn.Module):
             key_padding_mask=key_padding_mask,
             rope_cos=rope_cos,
             rope_sin=rope_sin,
-            temporal_bias=temporal_bias,
         )
         x = residual + x
 
@@ -881,7 +844,6 @@ class LongerEncoder(nn.Module):
         rope_cos: Optional[torch.Tensor] = None,
         rope_sin: Optional[torch.Tensor] = None,
         time_delta: Optional[torch.Tensor] = None,
-        temporal_bias_module: Optional[nn.Module] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         """Applies the LongerEncoder with adaptive cross/self attention.
 
@@ -892,8 +854,6 @@ class LongerEncoder(nn.Module):
                 original sequence length L).
             rope_sin: (1, L, head_dim), RoPE sine values.
             time_delta: (B, L), log1p(dt_hours) recency per sequence token.
-            temporal_bias_module: Module that maps pairwise time distances to
-                an additive attention bias.
 
         Returns:
             output: (B, top_k, D), compressed sequence.
@@ -926,11 +886,6 @@ class LongerEncoder(nn.Module):
                 q_rope_cos = torch.gather(cos_expanded, 1, idx)  # (B, top_k, head_dim)
                 q_rope_sin = torch.gather(sin_expanded, 1, idx)
 
-            temporal_bias = None
-            if temporal_bias_module is not None and time_delta is not None and new_time_delta is not None:
-                pairwise_delta = pairwise_log_time_delta(new_time_delta, time_delta)
-                temporal_bias = temporal_bias_module(pairwise_delta)
-
             # 4. Cross Attention (no causal mask since Q and K have different lengths)
             attn_out, _ = self.attn(
                 query=q_normed,
@@ -941,7 +896,6 @@ class LongerEncoder(nn.Module):
                 rope_sin=rope_sin,
                 q_rope_cos=q_rope_cos,
                 q_rope_sin=q_rope_sin,
-                temporal_bias=temporal_bias,
             )
             out = q + attn_out  # Residual based on q
         else:
@@ -959,11 +913,6 @@ class LongerEncoder(nn.Module):
                     L, device=x.device
                 )
 
-            temporal_bias = None
-            if temporal_bias_module is not None and time_delta is not None:
-                pairwise_delta = pairwise_log_time_delta(time_delta, time_delta)
-                temporal_bias = temporal_bias_module(pairwise_delta)
-
             attn_out, _ = self.attn(
                 query=x_normed,
                 key=x_normed,
@@ -972,7 +921,6 @@ class LongerEncoder(nn.Module):
                 attn_mask=attn_mask,
                 rope_cos=rope_cos,
                 rope_sin=rope_sin,
-                temporal_bias=temporal_bias,
             )
             out = x + attn_out
 
@@ -1098,8 +1046,6 @@ class MultiSeqHyFormerBlock(nn.Module):
         rope_cos_list: Optional[List[torch.Tensor]] = None,
         rope_sin_list: Optional[List[torch.Tensor]] = None,
         seq_time_deltas: Optional[List[torch.Tensor]] = None,
-        query_temporal_bias: Optional[nn.Module] = None,
-        seq_temporal_bias: Optional[nn.Module] = None,
     ) -> Tuple[list, torch.Tensor, list, list, Optional[List[torch.Tensor]]]:
         """Processes one multi-sequence HyFormer block step.
 
@@ -1111,8 +1057,6 @@ class MultiSeqHyFormerBlock(nn.Module):
             rope_cos_list: List of (1, L_i, head_dim) tensors, length S.
             rope_sin_list: List of (1, L_i, head_dim) tensors, length S.
             seq_time_deltas: List of (B, L_i) log1p(dt_hours) tensors.
-            query_temporal_bias: Module for query-to-sequence temporal decay.
-            seq_temporal_bias: Module for sequence-evolution token-token decay.
 
         Returns:
             A tuple (next_q_list, next_ns, next_seq_list, next_masks), where
@@ -1137,7 +1081,6 @@ class MultiSeqHyFormerBlock(nn.Module):
                 seq_tokens_list[i], seq_padding_masks[i],
                 rope_cos=rc, rope_sin=rs,
                 time_delta=td,
-                temporal_bias_module=seq_temporal_bias,
             )
             if len(result) == 3:
                 next_seq_i, mask_i, next_td_i = result
@@ -1154,12 +1097,9 @@ class MultiSeqHyFormerBlock(nn.Module):
         for i in range(S):
             rc = rope_cos_list[i] if rope_cos_list is not None else None
             rs = rope_sin_list[i] if rope_sin_list is not None else None
-            tb = None
-            if query_temporal_bias is not None and next_time_deltas is not None:
-                tb = query_temporal_bias(next_time_deltas[i])
             decoded_q_i = self.cross_attns[i](
                 q_tokens_list[i], next_seqs[i], next_masks[i],
-                rope_cos=rc, rope_sin=rs, temporal_bias=tb,
+                rope_cos=rc, rope_sin=rs,
             )
             decoded_qs.append(decoded_q_i)
 
@@ -1215,51 +1155,6 @@ class NSSelfAttention(nn.Module):
         x = self.norm(ns_tokens)
         x, _ = self.attn(x, x, x, need_weights=False)
         return residual + x
-
-
-class TemporalBias(nn.Module):
-    """Per-head learnable time-decay bias for attention scores.
-
-    Given log1p-compressed time deltas, produces an additive bias. A 2D input
-    (B, Lk) is treated as query-to-history recency and returns
-    (B, num_heads, 1, Lk). A 3D input (B, Lq, Lk) is treated as pairwise
-    token-token distance and returns (B, num_heads, Lq, Lk).
-    Each head learns its own decay rate, enabling multi-scale temporal focus.
-    """
-
-    def __init__(self, num_heads: int) -> None:
-        super().__init__()
-        self.alpha = nn.Parameter(torch.full((num_heads,), 0.1))
-
-    def forward(self, time_delta: torch.Tensor) -> torch.Tensor:
-        """Args:
-            time_delta: (B, Lk) or (B, Lq, Lk) log1p(dt_hours).
-        Returns:
-            Additive attention bias with a per-head temporal decay.
-        """
-        if time_delta.dim() == 2:
-            bias = -self.alpha.abs().view(1, -1, 1) * time_delta.unsqueeze(1)
-            return bias.unsqueeze(2)
-        if time_delta.dim() == 3:
-            return -self.alpha.abs().view(1, -1, 1, 1) * time_delta.unsqueeze(1)
-        raise ValueError(
-            f"TemporalBias expects a 2D or 3D tensor, got shape {tuple(time_delta.shape)}"
-        )
-
-
-def pairwise_log_time_delta(
-    q_time_delta: torch.Tensor,
-    k_time_delta: torch.Tensor,
-) -> torch.Tensor:
-    """Builds log1p-compressed token-token time distances from recency values.
-
-    q_time_delta and k_time_delta are log1p(current_ts - event_ts in hours).
-    The pairwise event distance is recoverable because both are measured from
-    the same current timestamp.
-    """
-    q_hours = torch.expm1(q_time_delta.clamp_min(0.0)).clamp_min(0.0)
-    k_hours = torch.expm1(k_time_delta.clamp_min(0.0)).clamp_min(0.0)
-    return torch.log1p((q_hours.unsqueeze(-1) - k_hours.unsqueeze(-2)).abs())
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1724,8 +1619,6 @@ class PCVRHyFormer(nn.Module):
         use_ns_self_attn: bool = False,
         # NS output fusion (fuse refined NS tokens into output)
         use_ns_output_fusion: bool = False,
-        # Temporal Attention Bias (per-head time decay in cross-attention)
-        use_temporal_bias: bool = False,
         # Inter-event time gap embedding
         use_time_gap: bool = False,
         user_sparse_dense_pair_specs: Optional[List[Tuple[int, int, int, int, int]]] = None,
@@ -1751,7 +1644,6 @@ class PCVRHyFormer(nn.Module):
         self.ns_tokenizer_type = ns_tokenizer_type
         self.hash_bucket_size = hash_bucket_size
         self.use_target_attention = use_target_attention
-        self.use_temporal_bias = use_temporal_bias
         self.use_time_gap = use_time_gap
         self.user_dense_proj_dim = user_dense_dim
         if user_dense_dim >= USER_DENSE_PAIR_END:
@@ -1984,14 +1876,6 @@ class PCVRHyFormer(nn.Module):
         if timestamp_cycle_dim > 0 or timestamp_id_dim > 0:
             self.timestamp_fusion_gate = nn.Linear(d_model, d_model)
             nn.init.constant_(self.timestamp_fusion_gate.bias, -2.0)
-
-        # ================== Temporal Attention Bias (optional) ==================
-        if use_temporal_bias:
-            self.temporal_bias = TemporalBias(num_heads)
-            self.seq_temporal_bias = TemporalBias(num_heads)
-        else:
-            self.temporal_bias = None
-            self.seq_temporal_bias = None
 
         # ================== HyFormer Components ==================
         # MultiSeqQueryGenerator
@@ -2621,8 +2505,6 @@ class PCVRHyFormer(nn.Module):
                 rope_cos_list=rope_cos_list,
                 rope_sin_list=rope_sin_list,
                 seq_time_deltas=curr_time_deltas,
-                query_temporal_bias=self.temporal_bias,
-                seq_temporal_bias=self.seq_temporal_bias,
             )
 
         # Output: concatenate all sequences' Q tokens then project via MLP

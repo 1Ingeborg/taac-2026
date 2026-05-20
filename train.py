@@ -294,13 +294,6 @@ def parse_args() -> argparse.Namespace:
                         action='store_false',
                         help='Disable NS output fusion (default)')
 
-    # Temporal Attention Bias.
-    parser.add_argument('--use_temporal_bias', action='store_true', default=False,
-                        help='Enable per-head temporal decay bias in cross-attention')
-    parser.add_argument('--no_temporal_bias', dest='use_temporal_bias',
-                        action='store_false',
-                        help='Disable temporal attention bias (default)')
-
     # Inter-event time gap.
     parser.add_argument('--use_time_gap', action='store_true', default=False,
                         help='Enable inter-event time gap embedding in sequences')
@@ -445,7 +438,6 @@ def main() -> None:
         "use_target_attention": args.use_target_attention,
         "use_ns_self_attn": args.use_ns_self_attn,
         "use_ns_output_fusion": args.use_ns_output_fusion,
-        "use_temporal_bias": args.use_temporal_bias,
         "use_time_gap": args.use_time_gap,
         "user_sparse_dense_pair_specs": build_user_sparse_dense_pair_specs(
             pcvr_dataset.user_int_schema,
