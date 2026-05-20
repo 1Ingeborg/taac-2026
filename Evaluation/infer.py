@@ -27,6 +27,7 @@ from dataset import (
     PCVRParquetDataset,
     NUM_TIME_BUCKETS,
     SEQ_TIME_CYCLE_DIM,
+    TIMESTAMP_ID_DIM,
 )
 from model import PCVRHyFormer, ModelInput
 
@@ -59,6 +60,9 @@ _FALLBACK_MODEL_CFG = {
     # Time features
     "num_time_buckets": NUM_TIME_BUCKETS,
     "seq_time_cycle_dim": SEQ_TIME_CYCLE_DIM,
+    "timestamp_cycle_dim": 0,
+    "timestamp_id_dim": TIMESTAMP_ID_DIM,
+    "num_time_gap_buckets": 0,
 
     # RankMixer / RoPE / embedding
     "rank_mixer_mode": "full",
@@ -180,6 +184,10 @@ def resolve_model_cfg(train_config: Dict[str, Any]) -> Dict[str, Any]:
     Special handling:
     - num_time_buckets can be derived from use_time_buckets.
     - seq_time_cycle_dim can be derived from use_seq_time_cycles.
+    - timestamp_cycle_dim can be derived from use_timestamp_cycles.
+    - timestamp_id_dim can be derived from use_timestamp_id_embeddings.
+    - num_time_gap_buckets should be present in new checkpoints; missing
+      values fall back to 0 for old checkpoints where use_time_gap was inert.
     """
     cfg: Dict[str, Any] = {}
 
@@ -208,6 +216,28 @@ def resolve_model_cfg(train_config: Dict[str, Any]) -> Dict[str, Any]:
                     "train_config missing both 'seq_time_cycle_dim' and "
                     f"'use_seq_time_cycles', using fallback = {cfg[key]}"
                 )
+            continue
+
+        if key == "timestamp_cycle_dim":
+            if "timestamp_cycle_dim" in train_config:
+                cfg[key] = train_config["timestamp_cycle_dim"]
+            elif "use_timestamp_cycles" in train_config:
+                cfg[key] = SEQ_TIME_CYCLE_DIM if train_config["use_timestamp_cycles"] else 0
+            else:
+                cfg[key] = _FALLBACK_MODEL_CFG[key]
+            continue
+
+        if key == "timestamp_id_dim":
+            if "timestamp_id_dim" in train_config:
+                cfg[key] = train_config["timestamp_id_dim"]
+            elif "use_timestamp_id_embeddings" in train_config:
+                cfg[key] = TIMESTAMP_ID_DIM if train_config["use_timestamp_id_embeddings"] else 0
+            else:
+                cfg[key] = _FALLBACK_MODEL_CFG[key]
+            continue
+
+        if key == "num_time_gap_buckets":
+            cfg[key] = train_config.get(key, _FALLBACK_MODEL_CFG[key])
             continue
 
         if key in train_config:
@@ -356,6 +386,7 @@ def _batch_to_model_input(
     seq_lens: Dict[str, torch.Tensor] = {}
     seq_time_buckets: Dict[str, torch.Tensor] = {}
     seq_time_cycles: Dict[str, torch.Tensor] = {}
+    seq_time_gap_buckets: Dict[str, torch.Tensor] = {}
 
     for domain in seq_domains:
         seq_data[domain] = device_batch[domain]
@@ -374,16 +405,39 @@ def _batch_to_model_input(
             f"{domain}_time_cycle",
             zero_cycle,
         )
+        seq_time_gap_buckets[domain] = device_batch.get(
+            f"{domain}_time_gap_bucket",
+            zero_long,
+        )
 
     return ModelInput(
         user_int_feats=device_batch["user_int_feats"],
         item_int_feats=device_batch["item_int_feats"],
         user_dense_feats=device_batch["user_dense_feats"],
         item_dense_feats=device_batch["item_dense_feats"],
+        timestamp_ids=device_batch.get(
+            "timestamp_ids",
+            torch.zeros(
+                device_batch["user_int_feats"].shape[0],
+                TIMESTAMP_ID_DIM,
+                dtype=torch.long,
+                device=device,
+            ),
+        ),
+        timestamp_cycles=device_batch.get(
+            "timestamp_cycle",
+            torch.zeros(
+                device_batch["user_int_feats"].shape[0],
+                SEQ_TIME_CYCLE_DIM,
+                dtype=torch.float,
+                device=device,
+            ),
+        ),
         seq_data=seq_data,
         seq_lens=seq_lens,
         seq_time_buckets=seq_time_buckets,
         seq_time_cycles=seq_time_cycles,
+        seq_time_gap_buckets=seq_time_gap_buckets,
     )
 
 

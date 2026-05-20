@@ -24,6 +24,7 @@ from dataset import (
     get_pcvr_data,
     NUM_TIME_BUCKETS,
     SEQ_TIME_CYCLE_DIM,
+    TIMESTAMP_ID_DIM,
 )
 from model import PCVRHyFormer
 from trainer import PCVRHyFormerRankingTrainer
@@ -161,9 +162,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--no_time_buckets', dest='use_time_buckets', action='store_false',
                         help='Disable the time-bucket embedding')
     parser.add_argument('--use_seq_time_cycles', action='store_true', default=True,
-                        help='Enable token-level hour/day/month cycle features for sequence timestamps')
+                        help='Enable token-level hour/day/month/weekend features for sequence timestamps')
     parser.add_argument('--no_seq_time_cycles', dest='use_seq_time_cycles', action='store_false',
                         help='Disable token-level sequence time cycle features')
+    parser.add_argument('--use_timestamp_cycles', action='store_true', default=False,
+                        help='Enable sample-level hour/day/month/weekend features for row timestamps')
+    parser.add_argument('--no_timestamp_cycles', dest='use_timestamp_cycles', action='store_false',
+                        help='Disable sample-level timestamp cycle features')
+    parser.add_argument('--use_timestamp_id_embeddings', action='store_true', default=True,
+                        help='Enable sample-level hour/day/month categorical embeddings for row timestamps')
+    parser.add_argument('--no_timestamp_id_embeddings', dest='use_timestamp_id_embeddings', action='store_false',
+                        help='Disable sample-level timestamp categorical embeddings')
     parser.add_argument('--rank_mixer_mode', type=str, default='full',
                         choices=['full', 'ffn_only', 'none'],
                         help='RankMixerBlock mode: '
@@ -418,6 +427,9 @@ def main() -> None:
         "action_num": args.action_num,
         "num_time_buckets": NUM_TIME_BUCKETS if args.use_time_buckets else 0,
         "seq_time_cycle_dim": SEQ_TIME_CYCLE_DIM if args.use_seq_time_cycles else 0,
+        "timestamp_cycle_dim": SEQ_TIME_CYCLE_DIM if args.use_timestamp_cycles else 0,
+        "timestamp_id_dim": TIMESTAMP_ID_DIM if args.use_timestamp_id_embeddings else 0,
+        "num_time_gap_buckets": NUM_TIME_BUCKETS if args.use_time_gap else 0,
         "rank_mixer_mode": args.rank_mixer_mode,
         "use_rope": args.use_rope,
         "rope_base": args.rope_base,
@@ -468,6 +480,15 @@ def main() -> None:
         "hidden": args.d_model,
     }
 
+    train_config = vars(args).copy()
+    train_config.update({
+        "num_time_buckets": model_args["num_time_buckets"],
+        "seq_time_cycle_dim": model_args["seq_time_cycle_dim"],
+        "timestamp_cycle_dim": model_args["timestamp_cycle_dim"],
+        "timestamp_id_dim": model_args["timestamp_id_dim"],
+        "num_time_gap_buckets": model_args["num_time_gap_buckets"],
+    })
+
     trainer = PCVRHyFormerRankingTrainer(
         model=model,
         train_loader=train_loader,
@@ -489,7 +510,7 @@ def main() -> None:
         schema_path=schema_path,
         ns_groups_path=args.ns_groups_json if args.ns_groups_json and os.path.exists(args.ns_groups_json) else None,
         eval_every_n_steps=args.eval_every_n_steps,
-        train_config=vars(args),
+        train_config=train_config,
         warmup_steps=args.warmup_steps,
         lr_schedule=args.lr_schedule,
         ema_decay=args.ema_decay,

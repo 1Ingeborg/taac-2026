@@ -22,6 +22,7 @@ from sklearn.metrics import roc_auc_score
 
 from utils import sigmoid_focal_loss, EarlyStopping, ModelEMA
 from model import ModelInput
+from dataset import SEQ_TIME_CYCLE_DIM, TIMESTAMP_ID_DIM
 
 
 class PCVRHyFormerRankingTrainer:
@@ -511,6 +512,7 @@ class PCVRHyFormerRankingTrainer:
         seq_lens: Dict[str, torch.Tensor] = {}
         seq_time_buckets: Dict[str, torch.Tensor] = {}
         seq_time_cycles: Dict[str, torch.Tensor] = {}
+        seq_time_gap_buckets: Dict[str, torch.Tensor] = {}
         for domain in seq_domains:
             seq_data[domain] = device_batch[domain]
             seq_lens[domain] = device_batch[f'{domain}_len']
@@ -521,16 +523,28 @@ class PCVRHyFormerRankingTrainer:
                 torch.zeros(B, L, dtype=torch.long, device=self.device))
             seq_time_cycles[domain] = device_batch.get(
                 f'{domain}_time_cycle',
-                torch.zeros(B, L, 6, dtype=torch.float, device=self.device))
+                torch.zeros(B, L, SEQ_TIME_CYCLE_DIM, dtype=torch.float, device=self.device))
+            seq_time_gap_buckets[domain] = device_batch.get(
+                f'{domain}_time_gap_bucket',
+                torch.zeros(B, L, dtype=torch.long, device=self.device))
         return ModelInput(
             user_int_feats=device_batch['user_int_feats'],
             item_int_feats=device_batch['item_int_feats'],
             user_dense_feats=device_batch['user_dense_feats'],
             item_dense_feats=device_batch['item_dense_feats'],
+            timestamp_ids=device_batch.get(
+                'timestamp_ids',
+                torch.zeros(device_batch['user_int_feats'].shape[0], TIMESTAMP_ID_DIM,
+                            dtype=torch.long, device=self.device)),
+            timestamp_cycles=device_batch.get(
+                'timestamp_cycle',
+                torch.zeros(device_batch['user_int_feats'].shape[0], SEQ_TIME_CYCLE_DIM,
+                            dtype=torch.float, device=self.device)),
             seq_data=seq_data,
             seq_lens=seq_lens,
             seq_time_buckets=seq_time_buckets,
             seq_time_cycles=seq_time_cycles,
+            seq_time_gap_buckets=seq_time_gap_buckets,
         )
 
     def _train_step(self, batch: Dict[str, Any]) -> float:
