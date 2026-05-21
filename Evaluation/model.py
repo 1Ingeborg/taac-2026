@@ -2,6 +2,7 @@
 
 import logging
 import math
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -24,6 +25,16 @@ class ModelInput(NamedTuple):
 
 USER_DENSE_PAIR_START = 256
 USER_DENSE_PAIR_END = 568
+USER_DENSE_87_START = 405
+USER_DENSE_87_SPLIT = 568
+USER_DENSE_87_END = 725
+USER_DENSE_DROP_MODES = {
+    'current_bug',
+    'pair_only',
+    'drop_87_all',
+    'keep_87_front',
+    'keep_87_back',
+}
 
 
 HIGH_MISSING_FEATURE_DROPOUT: Dict[str, Dict[int, float]] = {
@@ -1756,11 +1767,19 @@ class PCVRHyFormer(nn.Module):
         self.use_target_attention = use_target_attention
         self.use_temporal_bias = use_temporal_bias
         self.use_time_gap = use_time_gap
-        self.user_dense_proj_dim = user_dense_dim
-        if user_dense_dim >= USER_DENSE_PAIR_END:
-            self.user_dense_proj_dim = (
-                user_dense_dim - (USER_DENSE_PAIR_END - USER_DENSE_PAIR_START)
-            )
+        self.user_dense_drop_mode = os.environ.get(
+            'USER_DENSE_DROP_MODE', 'current_bug')
+        if self.user_dense_drop_mode not in USER_DENSE_DROP_MODES:
+            raise ValueError(
+                f"USER_DENSE_DROP_MODE must be one of "
+                f"{sorted(USER_DENSE_DROP_MODES)}, got {self.user_dense_drop_mode!r}")
+        self.user_dense_drop_spans = self._make_user_dense_drop_spans(
+            self.user_dense_drop_mode,
+            user_dense_dim,
+        )
+        self.user_dense_proj_dim = user_dense_dim - sum(
+            end - start for start, end in self.user_dense_drop_spans
+        )
         self._feature_dropout_spans = self._build_feature_dropout_spans(
             user_int_feature_specs=user_int_feature_specs,
             item_int_feature_specs=item_int_feature_specs,
@@ -2424,14 +2443,69 @@ class PCVRHyFormer(nn.Module):
         sparse_ptrs = {p.data_ptr() for p in self.get_sparse_params()}
         return [p for p in self.parameters() if p.data_ptr() not in sparse_ptrs]
 
+    @staticmethod
+    def _merge_spans(spans: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+        spans = sorted((start, end) for start, end in spans if start < end)
+        merged: List[Tuple[int, int]] = []
+        for start, end in spans:
+            if not merged or start > merged[-1][1]:
+                merged.append((start, end))
+            else:
+                prev_start, prev_end = merged[-1]
+                merged[-1] = (prev_start, max(prev_end, end))
+        return merged
+
+    @classmethod
+    def _make_user_dense_drop_spans(
+        cls,
+        mode: str,
+        dense_dim: int,
+    ) -> List[Tuple[int, int]]:
+        if dense_dim < USER_DENSE_PAIR_END:
+            return []
+
+        spans: List[Tuple[int, int]]
+        if mode == 'current_bug':
+            spans = [(USER_DENSE_PAIR_START, USER_DENSE_PAIR_END)]
+        elif mode == 'pair_only':
+            spans = [(USER_DENSE_PAIR_START, USER_DENSE_87_START)]
+        elif mode == 'drop_87_all':
+            spans = [(USER_DENSE_PAIR_START, USER_DENSE_87_END)]
+        elif mode == 'keep_87_front':
+            spans = [
+                (USER_DENSE_PAIR_START, USER_DENSE_87_START),
+                (USER_DENSE_87_SPLIT, USER_DENSE_87_END),
+            ]
+        elif mode == 'keep_87_back':
+            spans = [(USER_DENSE_PAIR_START, USER_DENSE_87_SPLIT)]
+        else:
+            raise ValueError(f"Unknown user dense drop mode: {mode}")
+
+        return [
+            (max(0, start), min(dense_dim, end))
+            for start, end in cls._merge_spans(spans)
+            if start < dense_dim
+        ]
+
     def _make_user_dense_proj_input(self, user_dense_feats: torch.Tensor) -> torch.Tensor:
-        """Drops fid62-66 dense values before the ordinary dense-token projection."""
-        if user_dense_feats.shape[1] < USER_DENSE_PAIR_END:
+        """Drop configured dense spans before the ordinary dense-token projection."""
+        if not self.user_dense_drop_spans:
             return user_dense_feats
-        return torch.cat([
-            user_dense_feats[:, :USER_DENSE_PAIR_START],
-            user_dense_feats[:, USER_DENSE_PAIR_END:],
-        ], dim=1)
+
+        parts = []
+        cursor = 0
+        dense_dim = user_dense_feats.shape[1]
+        for start, end in self.user_dense_drop_spans:
+            if start > dense_dim:
+                break
+            if cursor < start:
+                parts.append(user_dense_feats[:, cursor:start])
+            cursor = min(end, dense_dim)
+        if cursor < dense_dim:
+            parts.append(user_dense_feats[:, cursor:])
+        if not parts:
+            return user_dense_feats.new_zeros(user_dense_feats.shape[0], 0)
+        return torch.cat(parts, dim=1)
 
     def _make_user_dense_token(
         self,
