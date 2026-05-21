@@ -1710,6 +1710,9 @@ class PCVRHyFormer(nn.Module):
         seq_id_threshold: int = 10000,
         # NS tokenizer variant
         ns_tokenizer_type: str = 'rankmixer',
+        user_int_ns_tokens: Optional[int] = None,
+        user_dense_ns_tokens: int = 1,
+        item_int_ns_tokens: Optional[int] = None,
         user_ns_tokens: int = 0,
         item_ns_tokens: int = 0,
         # DCN-v2 cross network
@@ -1788,6 +1791,13 @@ class PCVRHyFormer(nn.Module):
 
         # ================== NS Tokens Construction ==================
 
+        if user_int_ns_tokens is None:
+            user_int_ns_tokens = user_ns_tokens
+        if item_int_ns_tokens is None:
+            item_int_ns_tokens = item_ns_tokens
+        if user_dense_ns_tokens <= 0:
+            user_dense_ns_tokens = 1
+
         if ns_tokenizer_type == 'group':
             # Original: one NS token per group
             self.user_ns_tokenizer = GroupNSTokenizer(
@@ -1812,40 +1822,41 @@ class PCVRHyFormer(nn.Module):
         elif ns_tokenizer_type == 'rankmixer':
             # RankMixer paper style: all embeddings cat → split → project
             # 0 means auto: fall back to group count
-            if user_ns_tokens <= 0:
-                user_ns_tokens = len(user_ns_groups)
-            if item_ns_tokens <= 0:
-                item_ns_tokens = len(item_ns_groups)
+            if user_int_ns_tokens <= 0:
+                user_int_ns_tokens = len(user_ns_groups)
+            if item_int_ns_tokens <= 0:
+                item_int_ns_tokens = len(item_ns_groups)
             self.user_ns_tokenizer = RankMixerNSTokenizer(
                 feature_specs=user_int_feature_specs,
                 groups=user_ns_groups,
                 emb_dim=emb_dim,
                 d_model=d_model,
-                num_ns_tokens=user_ns_tokens,
+                num_ns_tokens=user_int_ns_tokens,
                 emb_skip_threshold=emb_skip_threshold,
                 hash_bucket_size=hash_bucket_size,
             )
-            num_user_ns = user_ns_tokens
+            num_user_ns = user_int_ns_tokens
 
             self.item_ns_tokenizer = RankMixerNSTokenizer(
                 feature_specs=item_int_feature_specs,
                 groups=item_ns_groups,
                 emb_dim=emb_dim,
                 d_model=d_model,
-                num_ns_tokens=item_ns_tokens,
+                num_ns_tokens=item_int_ns_tokens,
                 emb_skip_threshold=emb_skip_threshold,
                 hash_bucket_size=hash_bucket_size,
             )
-            num_item_ns = item_ns_tokens
+            num_item_ns = item_int_ns_tokens
         else:
             raise ValueError(f"Unknown ns_tokenizer_type: {ns_tokenizer_type}")
 
         # User dense feature projection (if available)
         self.has_user_dense = user_dense_dim > 0
+        self.user_dense_ns_tokens = user_dense_ns_tokens if self.has_user_dense else 0
         self.user_sparse_dense_pair_residual = None
         if self.has_user_dense:
             self.user_dense_proj = nn.Sequential(
-                nn.Linear(self.user_dense_proj_dim, d_model),
+                nn.Linear(self.user_dense_proj_dim, self.user_dense_ns_tokens * d_model),
                 nn.LayerNorm(d_model),
             )
             if user_sparse_dense_pair_specs:
@@ -1864,7 +1875,7 @@ class PCVRHyFormer(nn.Module):
             )
 
         # Total NS token count
-        self.num_ns = (num_user_ns + (1 if self.has_user_dense else 0)
+        self.num_ns = (num_user_ns + self.user_dense_ns_tokens
                        + num_item_ns + (1 if self.has_item_dense else 0))
 
         # ================== SE-Net Feature Gating (optional) ==================
@@ -2438,13 +2449,19 @@ class PCVRHyFormer(nn.Module):
         user_int_feats: torch.Tensor,
         user_dense_feats: torch.Tensor,
     ) -> torch.Tensor:
-        """Builds the single user dense token plus paired sparse/dense residual."""
+        """Builds user dense tokens using the original dense feature path."""
         dense_proj_input = self._make_user_dense_proj_input(user_dense_feats)
-        user_dense_tok = F.silu(self.user_dense_proj(dense_proj_input))
+        B = user_dense_feats.shape[0]
+        user_dense_tok = self.user_dense_proj[0](dense_proj_input)
+        user_dense_tok = user_dense_tok.view(
+            B, self.user_dense_ns_tokens, self.d_model)
+        user_dense_tok = F.silu(self.user_dense_proj[1](user_dense_tok))
         if self.user_sparse_dense_pair_residual is not None:
-            user_dense_tok = user_dense_tok + self.user_sparse_dense_pair_residual(
+            residual = self.user_sparse_dense_pair_residual(
                 user_int_feats, user_dense_feats)
-        return user_dense_tok.unsqueeze(1)
+            user_dense_tok = user_dense_tok.clone()
+            user_dense_tok[:, 0, :] = user_dense_tok[:, 0, :] + residual
+        return user_dense_tok
 
     def _make_item_repr(self, item_tokens: torch.Tensor) -> torch.Tensor:
         """Pools item tokens with mean/max and projects to d_model."""
