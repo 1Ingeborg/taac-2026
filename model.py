@@ -1661,6 +1661,43 @@ class UserSparseDensePairResidual(nn.Module):
         return F.silu(self.proj(torch.cat(pooled, dim=-1)))
 
 
+class UserDensePositionResidual(nn.Module):
+    """Builds a residual from fixed-position user dense vector features."""
+
+    def __init__(
+        self,
+        dense_specs: List[Tuple[int, int, int]],
+        d_model: int,
+    ) -> None:
+        """Initializes dense vector residual features.
+
+        Args:
+            dense_specs: [(fid, dense_offset, length), ...].
+            d_model: Output residual dimension.
+        """
+        super().__init__()
+        self.dense_specs = dense_specs
+        self.projs = nn.ModuleList([
+            nn.Sequential(
+                nn.Linear(length, d_model),
+                nn.LayerNorm(d_model),
+                nn.SiLU(),
+            )
+            for _, _, length in dense_specs
+        ])
+        self.fusion = nn.Sequential(
+            nn.Linear(len(dense_specs) * d_model, d_model),
+            nn.LayerNorm(d_model),
+        )
+
+    def forward(self, user_dense_feats: torch.Tensor) -> torch.Tensor:
+        tokens = []
+        for proj, (_, dense_offset, length) in zip(self.projs, self.dense_specs):
+            values = user_dense_feats[:, dense_offset:dense_offset + length]
+            tokens.append(proj(values))
+        return F.silu(self.fusion(torch.cat(tokens, dim=-1)))
+
+
 class PCVRHyFormer(nn.Module):
     """PCVRHyFormer model for post-click conversion rate prediction.
 
@@ -1727,6 +1764,7 @@ class PCVRHyFormer(nn.Module):
         # Inter-event time gap embedding
         use_time_gap: bool = False,
         user_sparse_dense_pair_specs: Optional[List[Tuple[int, int, int, int, int]]] = None,
+        user_dense_position_specs: Optional[List[Tuple[int, int, int]]] = None,
         high_missing_feature_dropout: Optional[Dict[str, Dict[int, float]]] = None,
         group_dropout: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
@@ -1756,9 +1794,13 @@ class PCVRHyFormer(nn.Module):
             user_sparse_dense_pair_specs,
             user_dense_dim,
         )
+        self.user_dense_position_spans = self._merge_dense_position_spans(
+            user_dense_position_specs,
+            user_dense_dim,
+        )
         self.user_dense_group_specs = self._build_user_dense_group_specs(
             user_dense_feature_specs,
-            self.user_dense_pair_spans,
+            sorted(self.user_dense_pair_spans + self.user_dense_position_spans),
             user_dense_dim,
         )
         self._feature_dropout_spans = self._build_feature_dropout_spans(
@@ -1843,6 +1885,7 @@ class PCVRHyFormer(nn.Module):
         # User dense feature projection (if available)
         self.has_user_dense = user_dense_dim > 0
         self.user_sparse_dense_pair_residual = None
+        self.user_dense_position_residual = None
         if self.has_user_dense:
             self.user_dense_group_projs = nn.ModuleList([
                 nn.Sequential(
@@ -1860,6 +1903,11 @@ class PCVRHyFormer(nn.Module):
                 self.user_sparse_dense_pair_residual = UserSparseDensePairResidual(
                     pair_specs=user_sparse_dense_pair_specs,
                     emb_dim=emb_dim,
+                    d_model=d_model,
+                )
+            if user_dense_position_specs:
+                self.user_dense_position_residual = UserDensePositionResidual(
+                    dense_specs=user_dense_position_specs,
                     d_model=d_model,
                 )
 
@@ -2463,6 +2511,36 @@ class PCVRHyFormer(nn.Module):
         return merged
 
     @staticmethod
+    def _merge_dense_position_spans(
+        dense_specs: Optional[List[Tuple[int, int, int]]],
+        dense_dim: int,
+    ) -> List[Tuple[int, int]]:
+        """Return merged dense offsets reserved for fixed-position residuals."""
+        if not dense_specs:
+            return []
+
+        spans: List[Tuple[int, int]] = []
+        for fid, dense_offset, length in dense_specs:
+            start = int(dense_offset)
+            end = start + int(length)
+            if start < 0 or end > dense_dim or start >= end:
+                raise ValueError(
+                    f"Invalid dense position span for fid {fid}: "
+                    f"[{start}, {end}) with dense_dim={dense_dim}"
+                )
+            spans.append((start, end))
+
+        spans.sort()
+        merged: List[Tuple[int, int]] = []
+        for start, end in spans:
+            if not merged or start > merged[-1][1]:
+                merged.append((start, end))
+            else:
+                prev_start, prev_end = merged[-1]
+                merged[-1] = (prev_start, max(prev_end, end))
+        return merged
+
+    @staticmethod
     def _subtract_spans(
         start: int,
         end: int,
@@ -2556,6 +2634,9 @@ class PCVRHyFormer(nn.Module):
         if self.user_sparse_dense_pair_residual is not None:
             user_dense_tok = user_dense_tok + self.user_sparse_dense_pair_residual(
                 user_int_feats, user_dense_feats)
+        if self.user_dense_position_residual is not None:
+            user_dense_tok = user_dense_tok + self.user_dense_position_residual(
+                user_dense_feats)
         return user_dense_tok.unsqueeze(1)
 
     def _make_item_repr(self, item_tokens: torch.Tensor) -> torch.Tensor:

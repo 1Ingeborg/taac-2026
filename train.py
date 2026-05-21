@@ -31,6 +31,7 @@ from trainer import PCVRHyFormerRankingTrainer
 
 
 USER_SPARSE_DENSE_PAIR_FIDS = [62, 63, 64, 65, 66]
+USER_DENSE_POSITION_FIDS = [89, 90, 91]
 
 
 def build_feature_specs(
@@ -65,6 +66,26 @@ def build_user_sparse_dense_pair_specs(
             )
         vs = max(user_int_vocab_sizes[int_offset:int_offset + int_length])
         specs.append((fid, vs, int_offset, dense_offset, int_length))
+    return specs
+
+
+def parse_fid_list(value: str) -> List[int]:
+    """Parse a comma-separated fid list."""
+    value = value.strip()
+    if not value:
+        return []
+    return [int(part.strip()) for part in value.split(',') if part.strip()]
+
+
+def build_user_dense_position_specs(
+    user_dense_schema: FeatureSchema,
+    fids: List[int],
+) -> List[Tuple[int, int, int]]:
+    """Build fixed-position dense vector specs from FeatureSchema offsets."""
+    specs: List[Tuple[int, int, int]] = []
+    for fid in fids:
+        dense_offset, dense_length = user_dense_schema.get_offset_length(fid)
+        specs.append((fid, dense_offset, dense_length))
     return specs
 
 
@@ -249,6 +270,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--item_ns_tokens', type=int, default=0,
                         help='Number of item NS tokens in rankmixer mode '
                              '(0 = automatically use the number of item groups)')
+    parser.add_argument('--user_dense_position_fids', type=str,
+                        default=','.join(str(fid) for fid in USER_DENSE_POSITION_FIDS),
+                        help='Comma-separated user_dense fids modeled by the '
+                             'fixed-position dense residual branch. Empty disables it.')
 
     # DCN-v2 cross network.
     parser.add_argument('--num_cross_layers', type=int, default=0,
@@ -452,6 +477,10 @@ def main() -> None:
             pcvr_dataset.user_int_schema,
             pcvr_dataset.user_dense_schema,
             pcvr_dataset.user_int_vocab_sizes,
+        ),
+        "user_dense_position_specs": build_user_dense_position_specs(
+            pcvr_dataset.user_dense_schema,
+            parse_fid_list(args.user_dense_position_fids),
         ),
     }
 

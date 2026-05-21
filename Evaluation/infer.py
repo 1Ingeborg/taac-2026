@@ -93,6 +93,9 @@ _FALLBACK_MODEL_CFG = {
     "use_ns_output_fusion": False,
     "use_temporal_bias": False,
     "use_time_gap": False,
+
+    # User dense fixed-position residual. Empty keeps old checkpoints compatible.
+    "user_dense_position_fids": "",
 }
 
 _FALLBACK_SEQ_MAX_LENS = "seq_a:256,seq_b:256,seq_c:512,seq_d:512"
@@ -140,6 +143,30 @@ def build_user_sparse_dense_pair_specs(
         vs = max(user_int_vocab_sizes[int_offset:int_offset + int_length])
         specs.append((fid, vs, int_offset, dense_offset, int_length))
 
+    return specs
+
+
+def parse_fid_list(value: Any) -> List[int]:
+    """Parse a comma-separated fid list or a JSON list from train_config."""
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return [int(v) for v in value]
+    value = str(value).strip()
+    if not value:
+        return []
+    return [int(part.strip()) for part in value.split(',') if part.strip()]
+
+
+def build_user_dense_position_specs(
+    user_dense_schema: FeatureSchema,
+    fids: List[int],
+) -> List[Tuple[int, int, int]]:
+    """Build fixed-position dense vector specs from FeatureSchema offsets."""
+    specs: List[Tuple[int, int, int]] = []
+    for fid in fids:
+        dense_offset, dense_length = user_dense_schema.get_offset_length(fid)
+        specs.append((fid, dense_offset, dense_length))
     return specs
 
 
@@ -308,8 +335,13 @@ def build_model(
         dataset.user_dense_schema,
         dataset.user_int_vocab_sizes,
     )
+    user_dense_position_specs = build_user_dense_position_specs(
+        dataset.user_dense_schema,
+        parse_fid_list(model_cfg.pop("user_dense_position_fids", "")),
+    )
 
     logging.info(f"Using user_sparse_dense_pair_specs: {user_sparse_dense_pair_specs}")
+    logging.info(f"Using user_dense_position_specs: {user_dense_position_specs}")
     logging.info(f"Building PCVRHyFormer with cfg: {model_cfg}")
 
     model = PCVRHyFormer(
@@ -324,6 +356,7 @@ def build_model(
         item_int_feature_ids=dataset.item_int_schema.feature_ids,
         user_dense_feature_specs=dataset.user_dense_schema.entries,
         user_sparse_dense_pair_specs=user_sparse_dense_pair_specs,
+        user_dense_position_specs=user_dense_position_specs,
         **model_cfg,
     ).to(device)
 
