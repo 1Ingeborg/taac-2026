@@ -249,6 +249,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--item_ns_tokens', type=int, default=0,
                         help='Number of item NS tokens in rankmixer mode '
                              '(0 = automatically use the number of item groups)')
+    parser.add_argument('--user_int_ns_tokens', type=int, default=0,
+                        help='Alias for user sparse/int NS tokens in rankmixer mode')
+    parser.add_argument('--item_int_ns_tokens', type=int, default=0,
+                        help='Alias for item sparse/int NS tokens in rankmixer mode')
+    parser.add_argument('--user_dense_ns_tokens', type=int, default=1,
+                        help='Number of user dense NS tokens; 3 enables summary + fid61/fid87 split')
 
     # DCN-v2 cross network.
     parser.add_argument('--num_cross_layers', type=int, default=0,
@@ -438,6 +444,9 @@ def main() -> None:
         "ns_tokenizer_type": args.ns_tokenizer_type,
         "user_ns_tokens": args.user_ns_tokens,
         "item_ns_tokens": args.item_ns_tokens,
+        "user_int_ns_tokens": args.user_int_ns_tokens,
+        "item_int_ns_tokens": args.item_int_ns_tokens,
+        "user_dense_ns_tokens": args.user_dense_ns_tokens,
         "num_cross_layers": args.num_cross_layers,
         "cross_low_rank": args.cross_low_rank,
         "cross_dropout": args.cross_dropout,

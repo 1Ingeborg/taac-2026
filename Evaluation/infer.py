@@ -75,6 +75,9 @@ _FALLBACK_MODEL_CFG = {
     "ns_tokenizer_type": "rankmixer",
     "user_ns_tokens": 0,
     "item_ns_tokens": 0,
+    "user_int_ns_tokens": 0,
+    "item_int_ns_tokens": 0,
+    "user_dense_ns_tokens": 1,
 
     # DCN-v2 cross network
     "num_cross_layers": 0,

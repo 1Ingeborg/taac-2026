@@ -22,8 +22,8 @@ class ModelInput(NamedTuple):
     seq_time_gap_buckets: dict  # {domain: tensor [B, L]}
 
 
-USER_DENSE_PAIR_START = 256
-USER_DENSE_PAIR_END = 568
+USER_DENSE_PAIR_FIDS = (62, 63, 64, 65, 66)
+USER_DENSE_INDEPENDENT_FIDS = (61, 87)
 
 
 HIGH_MISSING_FEATURE_DROPOUT: Dict[str, Dict[int, float]] = {
@@ -1618,7 +1618,7 @@ class RankMixerNSTokenizer(nn.Module):
 
 
 class UserSparseDensePairResidual(nn.Module):
-    """Builds a residual vector from paired user sparse ids and dense values."""
+    """Legacy residual vector from paired user sparse ids and dense values."""
 
     def __init__(
         self,
@@ -1663,6 +1663,165 @@ class UserSparseDensePairResidual(nn.Module):
             pooled.append(weighted.sum(dim=1) / count)
 
         return F.silu(self.proj(torch.cat(pooled, dim=-1)))
+
+
+class UserDenseNSTokenizer(nn.Module):
+    """Builds user-dense NS tokens with aligned pair and independent paths."""
+
+    def __init__(
+        self,
+        user_dense_feature_specs: List[Tuple[int, int, int]],
+        pair_specs: List[Tuple[int, int, int, int, int]],
+        emb_dim: int,
+        d_model: int,
+        num_tokens: int = 3,
+        independent_fids: Tuple[int, ...] = USER_DENSE_INDEPENDENT_FIDS,
+        dense_clip: float = 5.0,
+    ) -> None:
+        super().__init__()
+        if num_tokens < 1:
+            raise ValueError("user_dense_ns_tokens must be >= 1")
+
+        self.num_tokens = num_tokens
+        self.emb_dim = emb_dim
+        self.d_model = d_model
+        self.dense_clip = dense_clip
+        self.pair_specs = pair_specs
+        self.independent_fids = tuple(independent_fids)
+        self.dense_specs = {int(fid): (int(offset), int(length))
+                            for fid, offset, length in user_dense_feature_specs}
+
+        self.pair_embs = nn.ModuleList([
+            nn.Embedding(int(vs) + 1, emb_dim, padding_idx=0)
+            for _, vs, _, _, _ in pair_specs
+        ])
+        self.pair_weight_projs = nn.ModuleList([
+            nn.Linear(1, emb_dim)
+            for _ in pair_specs
+        ])
+        self.pair_dense_projs = nn.ModuleList([
+            nn.Sequential(nn.Linear(int(length), emb_dim), nn.LayerNorm(emb_dim))
+            for _, _, _, _, length in pair_specs
+        ])
+        self.pair_fuse_projs = nn.ModuleList([
+            nn.Sequential(nn.Linear(emb_dim * 2, emb_dim), nn.LayerNorm(emb_dim))
+            for _ in pair_specs
+        ])
+
+        summary_fids = []
+        pair_fids = {int(fid) for fid, _, _, _, _ in pair_specs}
+        independent_set = set(self.independent_fids)
+        for fid in sorted(self.dense_specs):
+            if fid not in pair_fids and fid not in independent_set:
+                summary_fids.append(fid)
+        self.summary_fids = summary_fids
+        self.summary_projs = nn.ModuleDict({
+            str(fid): nn.Sequential(
+                nn.Linear(self.dense_specs[fid][1], emb_dim),
+                nn.LayerNorm(emb_dim),
+            )
+            for fid in summary_fids
+        })
+        summary_count = len(pair_specs) + len(summary_fids)
+        self.summary_proj = nn.Sequential(
+            nn.Linear(max(summary_count, 1) * emb_dim, d_model),
+            nn.LayerNorm(d_model),
+        )
+
+        self.independent_projs = nn.ModuleDict()
+        self.independent_nulls = nn.ParameterDict()
+        for fid in self.independent_fids:
+            if fid not in self.dense_specs:
+                continue
+            _, length = self.dense_specs[fid]
+            self.independent_projs[str(fid)] = nn.Sequential(
+                nn.Linear(length, d_model),
+                nn.LayerNorm(d_model),
+            )
+            self.independent_nulls[str(fid)] = nn.Parameter(torch.zeros(d_model))
+
+        self.extra_summary_projs = nn.ModuleList([
+            nn.Sequential(
+                nn.Linear(max(summary_count, 1) * emb_dim, d_model),
+                nn.LayerNorm(d_model),
+            )
+            for _ in range(max(0, num_tokens - 1 - len(self.independent_projs)))
+        ])
+
+    def _smooth(self, values: torch.Tensor) -> torch.Tensor:
+        if self.dense_clip <= 0:
+            return values
+        return torch.tanh(values / self.dense_clip) * self.dense_clip
+
+    def _slice_dense(self, user_dense_feats: torch.Tensor, fid: int) -> torch.Tensor:
+        offset, length = self.dense_specs[fid]
+        return user_dense_feats[:, offset:offset + length]
+
+    def _summary_vector(
+        self,
+        user_int_feats: torch.Tensor,
+        user_dense_feats: torch.Tensor,
+    ) -> torch.Tensor:
+        parts = []
+        for emb, weight_proj, dense_proj, fuse_proj, spec in zip(
+            self.pair_embs,
+            self.pair_weight_projs,
+            self.pair_dense_projs,
+            self.pair_fuse_projs,
+            self.pair_specs,
+        ):
+            _, _, int_offset, dense_offset, length = spec
+            ids = user_int_feats[:, int_offset:int_offset + length].long()
+            values = self._smooth(user_dense_feats[:, dense_offset:dense_offset + length])
+            mask = (ids != 0).to(values.dtype)
+
+            emb_all = emb(ids)
+            dense_weight = torch.tanh(weight_proj(values.unsqueeze(-1)))
+            fused = emb_all * (1.0 + dense_weight)
+            count = mask.sum(dim=1, keepdim=True).clamp(min=1.0)
+            aligned = (fused * mask.unsqueeze(-1)).sum(dim=1) / count
+            dense_summary = F.silu(dense_proj(values))
+            parts.append(F.silu(fuse_proj(torch.cat([aligned, dense_summary], dim=-1))))
+
+        for fid in self.summary_fids:
+            values = self._smooth(self._slice_dense(user_dense_feats, fid))
+            parts.append(F.silu(self.summary_projs[str(fid)](values)))
+
+        if not parts:
+            return user_dense_feats.new_zeros(user_dense_feats.shape[0], self.emb_dim)
+        return torch.cat(parts, dim=-1)
+
+    def _independent_token(self, user_dense_feats: torch.Tensor, fid: int) -> torch.Tensor:
+        values = self._smooth(self._slice_dense(user_dense_feats, fid))
+        token = F.silu(self.independent_projs[str(fid)](values))
+        missing = values.abs().sum(dim=1, keepdim=True) == 0
+        null = self.independent_nulls[str(fid)].view(1, -1).to(dtype=token.dtype)
+        return torch.where(missing, null.expand_as(token), token)
+
+    def forward(
+        self,
+        user_int_feats: torch.Tensor,
+        user_dense_feats: torch.Tensor,
+    ) -> torch.Tensor:
+        summary = self._summary_vector(user_int_feats, user_dense_feats)
+        tokens = [F.silu(self.summary_proj(summary)).unsqueeze(1)]
+
+        for fid in self.independent_fids:
+            if len(tokens) >= self.num_tokens:
+                break
+            if str(fid) in self.independent_projs:
+                tokens.append(self._independent_token(user_dense_feats, fid).unsqueeze(1))
+
+        for proj in self.extra_summary_projs:
+            if len(tokens) >= self.num_tokens:
+                break
+            tokens.append(F.silu(proj(summary)).unsqueeze(1))
+
+        while len(tokens) < self.num_tokens:
+            tokens.append(user_dense_feats.new_zeros(
+                user_dense_feats.shape[0], 1, self.d_model, dtype=torch.float))
+
+        return torch.cat(tokens, dim=1)
 
 
 class PCVRHyFormer(nn.Module):
@@ -1712,6 +1871,9 @@ class PCVRHyFormer(nn.Module):
         ns_tokenizer_type: str = 'rankmixer',
         user_ns_tokens: int = 0,
         item_ns_tokens: int = 0,
+        user_int_ns_tokens: int = 0,
+        item_int_ns_tokens: int = 0,
+        user_dense_ns_tokens: int = 1,
         # DCN-v2 cross network
         num_cross_layers: int = 0,
         cross_low_rank: int = 0,
@@ -1756,11 +1918,11 @@ class PCVRHyFormer(nn.Module):
         self.use_target_attention = use_target_attention
         self.use_temporal_bias = use_temporal_bias
         self.use_time_gap = use_time_gap
-        self.user_dense_proj_dim = user_dense_dim
-        if user_dense_dim >= USER_DENSE_PAIR_END:
-            self.user_dense_proj_dim = (
-                user_dense_dim - (USER_DENSE_PAIR_END - USER_DENSE_PAIR_START)
-            )
+        self.user_dense_ns_tokens = max(1, int(user_dense_ns_tokens))
+        if user_int_ns_tokens > 0:
+            user_ns_tokens = user_int_ns_tokens
+        if item_int_ns_tokens > 0:
+            item_ns_tokens = item_int_ns_tokens
         self._feature_dropout_spans = self._build_feature_dropout_spans(
             user_int_feature_specs=user_int_feature_specs,
             item_int_feature_specs=item_int_feature_specs,
@@ -1843,17 +2005,41 @@ class PCVRHyFormer(nn.Module):
         # User dense feature projection (if available)
         self.has_user_dense = user_dense_dim > 0
         self.user_sparse_dense_pair_residual = None
+        self.user_dense_tokenizer = None
         if self.has_user_dense:
-            self.user_dense_proj = nn.Sequential(
-                nn.Linear(self.user_dense_proj_dim, d_model),
-                nn.LayerNorm(d_model),
+            use_split_dense = (
+                self.user_dense_ns_tokens > 1
+                and user_dense_feature_specs is not None
+                and user_sparse_dense_pair_specs
             )
-            if user_sparse_dense_pair_specs:
+            if use_split_dense:
+                self.user_dense_tokenizer = UserDenseNSTokenizer(
+                    user_dense_feature_specs=user_dense_feature_specs,
+                    pair_specs=user_sparse_dense_pair_specs,
+                    emb_dim=emb_dim,
+                    d_model=d_model,
+                    num_tokens=self.user_dense_ns_tokens,
+                )
+                logging.info(
+                    "UserDenseNSTokenizer enabled: tokens=%d, pair_fids=%s, independent_fids=%s",
+                    self.user_dense_ns_tokens,
+                    [fid for fid, _, _, _, _ in user_sparse_dense_pair_specs],
+                    list(USER_DENSE_INDEPENDENT_FIDS),
+                )
+            else:
+                self.user_dense_proj = nn.Sequential(
+                    nn.Linear(user_dense_dim, d_model),
+                    nn.LayerNorm(d_model),
+                )
+            if (not use_split_dense) and user_sparse_dense_pair_specs:
                 self.user_sparse_dense_pair_residual = UserSparseDensePairResidual(
                     pair_specs=user_sparse_dense_pair_specs,
                     emb_dim=emb_dim,
                     d_model=d_model,
                 )
+        num_user_dense_ns = self.user_dense_ns_tokens if self.user_dense_tokenizer is not None else (
+            1 if self.has_user_dense else 0
+        )
 
         # Item dense feature projection (if available)
         self.has_item_dense = item_dense_dim > 0
@@ -1864,7 +2050,7 @@ class PCVRHyFormer(nn.Module):
             )
 
         # Total NS token count
-        self.num_ns = (num_user_ns + (1 if self.has_user_dense else 0)
+        self.num_ns = (num_user_ns + num_user_dense_ns
                        + num_item_ns + (1 if self.has_item_dense else 0))
 
         # ================== SE-Net Feature Gating (optional) ==================
@@ -2301,6 +2487,10 @@ class PCVRHyFormer(nn.Module):
             for emb in self.user_sparse_dense_pair_residual.embs:
                 nn.init.xavier_normal_(emb.weight.data)
                 emb.weight.data[0, :] = 0
+        if self.user_dense_tokenizer is not None:
+            for emb in self.user_dense_tokenizer.pair_embs:
+                nn.init.xavier_normal_(emb.weight.data)
+                emb.weight.data[0, :] = 0
 
         if self.num_time_buckets > 0:
             nn.init.xavier_normal_(self.time_embedding.weight.data)
@@ -2398,6 +2588,18 @@ class PCVRHyFormer(nn.Module):
                     reinit_count += 1
                 else:
                     skip_count += 1
+        if self.user_dense_tokenizer is not None:
+            for emb, (_, vs, _, _, _) in zip(
+                self.user_dense_tokenizer.pair_embs,
+                self.user_dense_tokenizer.pair_specs,
+            ):
+                if int(vs) > cardinality_threshold:
+                    nn.init.xavier_normal_(emb.weight.data)
+                    emb.weight.data[0, :] = 0
+                    reinit_ptrs.add(emb.weight.data_ptr())
+                    reinit_count += 1
+                else:
+                    skip_count += 1
 
         # time_embedding is always preserved
         if self.num_time_buckets > 0:
@@ -2424,23 +2626,16 @@ class PCVRHyFormer(nn.Module):
         sparse_ptrs = {p.data_ptr() for p in self.get_sparse_params()}
         return [p for p in self.parameters() if p.data_ptr() not in sparse_ptrs]
 
-    def _make_user_dense_proj_input(self, user_dense_feats: torch.Tensor) -> torch.Tensor:
-        """Drops fid62-66 dense values before the ordinary dense-token projection."""
-        if user_dense_feats.shape[1] < USER_DENSE_PAIR_END:
-            return user_dense_feats
-        return torch.cat([
-            user_dense_feats[:, :USER_DENSE_PAIR_START],
-            user_dense_feats[:, USER_DENSE_PAIR_END:],
-        ], dim=1)
-
     def _make_user_dense_token(
         self,
         user_int_feats: torch.Tensor,
         user_dense_feats: torch.Tensor,
     ) -> torch.Tensor:
-        """Builds the single user dense token plus paired sparse/dense residual."""
-        dense_proj_input = self._make_user_dense_proj_input(user_dense_feats)
-        user_dense_tok = F.silu(self.user_dense_proj(dense_proj_input))
+        """Builds user dense NS token(s)."""
+        if self.user_dense_tokenizer is not None:
+            return self.user_dense_tokenizer(user_int_feats, user_dense_feats)
+
+        user_dense_tok = F.silu(self.user_dense_proj(user_dense_feats))
         if self.user_sparse_dense_pair_residual is not None:
             user_dense_tok = user_dense_tok + self.user_sparse_dense_pair_residual(
                 user_int_feats, user_dense_feats)
