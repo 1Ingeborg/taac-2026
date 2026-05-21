@@ -243,12 +243,17 @@ def parse_args() -> argparse.Namespace:
                              'group = project each group to one token, '
                              'rankmixer = concatenate all embeddings then split into '
                              'equal-size chunks (token count is tunable)')
+    parser.add_argument('--user_int_ns_tokens', type=int, default=None,
+                        help='Number of user integer NS tokens in rankmixer mode '
+                             '(0 = automatically use the number of user integer groups)')
     parser.add_argument('--user_ns_tokens', type=int, default=0,
-                        help='Number of user NS tokens in rankmixer mode '
-                             '(0 = automatically use the number of user groups)')
+                        help='Deprecated alias for --user_int_ns_tokens')
     parser.add_argument('--item_ns_tokens', type=int, default=0,
                         help='Number of item NS tokens in rankmixer mode '
                              '(0 = automatically use the number of item groups)')
+    parser.add_argument('--user_dense_ns_tokens', type=int, default=1,
+                        help='Number of user dense NS tokens '
+                             '(values <= 0 fall back to 1 when user dense features exist)')
 
     # DCN-v2 cross network.
     parser.add_argument('--num_cross_layers', type=int, default=0,
@@ -323,6 +328,10 @@ def parse_args() -> argparse.Namespace:
                         help='AdamW weight decay for dense parameters')
 
     args = parser.parse_args()
+    if args.user_int_ns_tokens is None:
+        args.user_int_ns_tokens = args.user_ns_tokens
+    else:
+        args.user_ns_tokens = args.user_int_ns_tokens
 
     # Environment variables take precedence.
     args.data_dir = os.environ.get('TRAIN_DATA_PATH', args.data_dir)
@@ -436,8 +445,10 @@ def main() -> None:
         "emb_skip_threshold": args.emb_skip_threshold,
         "seq_id_threshold": args.seq_id_threshold,
         "ns_tokenizer_type": args.ns_tokenizer_type,
+        "user_int_ns_tokens": args.user_int_ns_tokens,
         "user_ns_tokens": args.user_ns_tokens,
         "item_ns_tokens": args.item_ns_tokens,
+        "user_dense_ns_tokens": args.user_dense_ns_tokens,
         "num_cross_layers": args.num_cross_layers,
         "cross_low_rank": args.cross_low_rank,
         "cross_dropout": args.cross_dropout,

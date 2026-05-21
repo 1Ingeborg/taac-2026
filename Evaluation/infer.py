@@ -73,8 +73,10 @@ _FALLBACK_MODEL_CFG = {
 
     # NS tokenizer
     "ns_tokenizer_type": "rankmixer",
+    "user_int_ns_tokens": 0,
     "user_ns_tokens": 0,
     "item_ns_tokens": 0,
+    "user_dense_ns_tokens": 1,
 
     # DCN-v2 cross network
     "num_cross_layers": 0,
@@ -238,6 +240,25 @@ def resolve_model_cfg(train_config: Dict[str, Any]) -> Dict[str, Any]:
 
         if key == "num_time_gap_buckets":
             cfg[key] = train_config.get(key, _FALLBACK_MODEL_CFG[key])
+            continue
+
+        if key == "user_int_ns_tokens":
+            if "user_int_ns_tokens" in train_config:
+                cfg[key] = train_config["user_int_ns_tokens"]
+            elif "user_ns_tokens" in train_config:
+                cfg[key] = train_config["user_ns_tokens"]
+            else:
+                cfg[key] = _FALLBACK_MODEL_CFG[key]
+                logging.warning(
+                    f"train_config missing '{key}', using fallback = {cfg[key]}"
+                )
+            continue
+
+        if key == "user_ns_tokens":
+            cfg[key] = train_config.get(
+                "user_ns_tokens",
+                train_config.get("user_int_ns_tokens", _FALLBACK_MODEL_CFG[key]),
+            )
             continue
 
         if key in train_config:

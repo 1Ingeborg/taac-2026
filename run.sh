@@ -1,12 +1,14 @@
 #!/bin/bash
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 export PYTHONPATH="${SCRIPT_DIR}:${PYTHONPATH}"
+PYTHON_BIN="${PYTHON_BIN:-python3}"
 
 # ---- Active config: RankMixer NS tokenizer (no ns_groups.json required) ----
-python3 -u "${SCRIPT_DIR}/train.py" \
+"${PYTHON_BIN}" -u "${SCRIPT_DIR}/train.py" \
     --ns_tokenizer_type rankmixer \
-    --user_ns_tokens 3 \
-    --item_ns_tokens 4 \
+    --user_int_ns_tokens 2 \
+    --item_ns_tokens 3 \
+    --user_dense_ns_tokens 3 \
     --num_queries 2 \
     --ns_groups_json "" \
     --emb_skip_threshold 1000000 \
@@ -36,7 +38,7 @@ python3 -u "${SCRIPT_DIR}/train.py" \
 # only num_queries=1 satisfies d_model % T == 0 (T = num_queries*4 + num_ns).
 # To switch, comment out the block above and uncomment the block below.
 #
-# python3 -u "${SCRIPT_DIR}/train.py" \
+# "${PYTHON_BIN}" -u "${SCRIPT_DIR}/train.py" \
 #     --ns_tokenizer_type group \
 #     --ns_groups_json "${SCRIPT_DIR}/ns_groups.json" \
 #     --num_queries 1 \
