@@ -22,10 +22,6 @@ class ModelInput(NamedTuple):
     seq_time_gap_buckets: dict  # {domain: tensor [B, L]}
 
 
-USER_DENSE_PAIR_START = 256
-USER_DENSE_PAIR_END = 568
-
-
 HIGH_MISSING_FEATURE_DROPOUT: Dict[str, Dict[int, float]] = {
     # High-missing user categorical/list features from EDA. Values are dropped
     # to the existing 0 missing/padding bucket during training only.
@@ -1756,11 +1752,15 @@ class PCVRHyFormer(nn.Module):
         self.use_target_attention = use_target_attention
         self.use_temporal_bias = use_temporal_bias
         self.use_time_gap = use_time_gap
-        self.user_dense_proj_dim = user_dense_dim
-        if user_dense_dim >= USER_DENSE_PAIR_END:
-            self.user_dense_proj_dim = (
-                user_dense_dim - (USER_DENSE_PAIR_END - USER_DENSE_PAIR_START)
-            )
+        self.user_dense_pair_spans = self._merge_dense_pair_spans(
+            user_sparse_dense_pair_specs,
+            user_dense_dim,
+        )
+        self.user_dense_group_specs = self._build_user_dense_group_specs(
+            user_dense_feature_specs,
+            self.user_dense_pair_spans,
+            user_dense_dim,
+        )
         self._feature_dropout_spans = self._build_feature_dropout_spans(
             user_int_feature_specs=user_int_feature_specs,
             item_int_feature_specs=item_int_feature_specs,
@@ -1844,8 +1844,16 @@ class PCVRHyFormer(nn.Module):
         self.has_user_dense = user_dense_dim > 0
         self.user_sparse_dense_pair_residual = None
         if self.has_user_dense:
-            self.user_dense_proj = nn.Sequential(
-                nn.Linear(self.user_dense_proj_dim, d_model),
+            self.user_dense_group_projs = nn.ModuleList([
+                nn.Sequential(
+                    nn.Linear(input_dim, d_model),
+                    nn.LayerNorm(d_model),
+                    nn.SiLU(),
+                )
+                for _, _, input_dim in self.user_dense_group_specs
+            ])
+            self.user_dense_fusion = nn.Sequential(
+                nn.Linear(len(self.user_dense_group_specs) * d_model, d_model),
                 nn.LayerNorm(d_model),
             )
             if user_sparse_dense_pair_specs:
@@ -2424,14 +2432,119 @@ class PCVRHyFormer(nn.Module):
         sparse_ptrs = {p.data_ptr() for p in self.get_sparse_params()}
         return [p for p in self.parameters() if p.data_ptr() not in sparse_ptrs]
 
+    @staticmethod
+    def _merge_dense_pair_spans(
+        pair_specs: Optional[List[Tuple[int, int, int, int, int]]],
+        dense_dim: int,
+    ) -> List[Tuple[int, int]]:
+        """Return merged dense offsets reserved for sparse/dense pair residuals."""
+        if not pair_specs:
+            return []
+
+        spans: List[Tuple[int, int]] = []
+        for fid, _, _, dense_offset, length in pair_specs:
+            start = int(dense_offset)
+            end = start + int(length)
+            if start < 0 or end > dense_dim or start >= end:
+                raise ValueError(
+                    f"Invalid dense pair span for fid {fid}: "
+                    f"[{start}, {end}) with dense_dim={dense_dim}"
+                )
+            spans.append((start, end))
+
+        spans.sort()
+        merged: List[Tuple[int, int]] = []
+        for start, end in spans:
+            if not merged or start > merged[-1][1]:
+                merged.append((start, end))
+            else:
+                prev_start, prev_end = merged[-1]
+                merged[-1] = (prev_start, max(prev_end, end))
+        return merged
+
+    @staticmethod
+    def _subtract_spans(
+        start: int,
+        end: int,
+        drop_spans: List[Tuple[int, int]],
+    ) -> List[Tuple[int, int]]:
+        """Subtract sorted dense spans from a feature span."""
+        parts: List[Tuple[int, int]] = []
+        cursor = start
+        for drop_start, drop_end in drop_spans:
+            if drop_end <= cursor:
+                continue
+            if drop_start >= end:
+                break
+            if cursor < drop_start:
+                parts.append((cursor, min(drop_start, end)))
+            cursor = max(cursor, min(drop_end, end))
+            if cursor >= end:
+                break
+        if cursor < end:
+            parts.append((cursor, end))
+        return parts
+
+    @classmethod
+    def _build_user_dense_group_specs(
+        cls,
+        dense_feature_specs: Optional[List[Tuple[int, int, int]]],
+        pair_spans: List[Tuple[int, int]],
+        dense_dim: int,
+    ) -> List[Tuple[str, List[Tuple[int, int]], int]]:
+        """Group ordinary user dense features into fid61, fid87, and small dense blocks."""
+        grouped: Dict[str, List[Tuple[int, int]]] = {
+            'fid61': [],
+            'fid87': [],
+            'small': [],
+        }
+
+        if dense_feature_specs:
+            for fid, offset, length in dense_feature_specs:
+                start = int(offset)
+                end = start + int(length)
+                kept_spans = cls._subtract_spans(start, end, pair_spans)
+                if not kept_spans:
+                    continue
+                if int(fid) == 61:
+                    grouped['fid61'].extend(kept_spans)
+                elif int(fid) == 87:
+                    grouped['fid87'].extend(kept_spans)
+                else:
+                    grouped['small'].extend(kept_spans)
+        else:
+            grouped['small'].extend(cls._subtract_spans(0, dense_dim, pair_spans))
+
+        specs: List[Tuple[str, List[Tuple[int, int]], int]] = []
+        for name in ('fid61', 'fid87', 'small'):
+            spans = grouped[name]
+            input_dim = sum(end - start for start, end in spans)
+            if input_dim > 0:
+                specs.append((name, spans, input_dim))
+        if not specs:
+            specs.append(('empty', [], 0))
+        return specs
+
+    @staticmethod
+    def _slice_dense_spans(
+        user_dense_feats: torch.Tensor,
+        spans: List[Tuple[int, int]],
+    ) -> torch.Tensor:
+        if not spans:
+            return user_dense_feats.new_zeros(user_dense_feats.shape[0], 0)
+        return torch.cat([user_dense_feats[:, start:end] for start, end in spans], dim=1)
+
     def _make_user_dense_proj_input(self, user_dense_feats: torch.Tensor) -> torch.Tensor:
-        """Drops fid62-66 dense values before the ordinary dense-token projection."""
-        if user_dense_feats.shape[1] < USER_DENSE_PAIR_END:
-            return user_dense_feats
-        return torch.cat([
-            user_dense_feats[:, :USER_DENSE_PAIR_START],
-            user_dense_feats[:, USER_DENSE_PAIR_END:],
-        ], dim=1)
+        """Drops dense values already modeled by sparse/dense pair residuals."""
+        spans = self._subtract_spans(0, user_dense_feats.shape[1], self.user_dense_pair_spans)
+        return self._slice_dense_spans(user_dense_feats, spans)
+
+    def _make_grouped_user_dense_token(self, user_dense_feats: torch.Tensor) -> torch.Tensor:
+        group_tokens = []
+        for (_, spans, _), proj in zip(self.user_dense_group_specs, self.user_dense_group_projs):
+            group_input = self._slice_dense_spans(user_dense_feats, spans)
+            group_tokens.append(proj(group_input))
+        return F.silu(self.user_dense_fusion(torch.cat(group_tokens, dim=-1)))
 
     def _make_user_dense_token(
         self,
@@ -2439,8 +2552,7 @@ class PCVRHyFormer(nn.Module):
         user_dense_feats: torch.Tensor,
     ) -> torch.Tensor:
         """Builds the single user dense token plus paired sparse/dense residual."""
-        dense_proj_input = self._make_user_dense_proj_input(user_dense_feats)
-        user_dense_tok = F.silu(self.user_dense_proj(dense_proj_input))
+        user_dense_tok = self._make_grouped_user_dense_token(user_dense_feats)
         if self.user_sparse_dense_pair_residual is not None:
             user_dense_tok = user_dense_tok + self.user_sparse_dense_pair_residual(
                 user_int_feats, user_dense_feats)
