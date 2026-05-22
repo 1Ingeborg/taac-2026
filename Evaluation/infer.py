@@ -76,8 +76,6 @@ _FALLBACK_MODEL_CFG = {
     "user_int_ns_tokens": 0,
     "user_dense_ns_tokens": 1,
     "item_int_ns_tokens": 0,
-    "user_ns_tokens": 0,
-    "item_ns_tokens": 0,
 
     # DCN-v2 cross network
     "num_cross_layers": 0,
@@ -244,31 +242,11 @@ def resolve_model_cfg(train_config: Dict[str, Any]) -> Dict[str, Any]:
             continue
 
         if key == "user_int_ns_tokens":
-            cfg[key] = train_config.get(
-                "user_int_ns_tokens",
-                train_config.get("user_ns_tokens", _FALLBACK_MODEL_CFG[key]),
-            )
+            cfg[key] = train_config.get(key, _FALLBACK_MODEL_CFG[key])
             continue
 
         if key == "item_int_ns_tokens":
-            cfg[key] = train_config.get(
-                "item_int_ns_tokens",
-                train_config.get("item_ns_tokens", _FALLBACK_MODEL_CFG[key]),
-            )
-            continue
-
-        if key == "user_ns_tokens":
-            cfg[key] = train_config.get(
-                "user_ns_tokens",
-                train_config.get("user_int_ns_tokens", _FALLBACK_MODEL_CFG[key]),
-            )
-            continue
-
-        if key == "item_ns_tokens":
-            cfg[key] = train_config.get(
-                "item_ns_tokens",
-                train_config.get("item_int_ns_tokens", _FALLBACK_MODEL_CFG[key]),
-            )
+            cfg[key] = train_config.get(key, _FALLBACK_MODEL_CFG[key])
             continue
 
         if key in train_config:

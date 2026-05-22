@@ -1713,8 +1713,6 @@ class PCVRHyFormer(nn.Module):
         user_int_ns_tokens: Optional[int] = None,
         user_dense_ns_tokens: int = 1,
         item_int_ns_tokens: Optional[int] = None,
-        user_ns_tokens: int = 0,
-        item_ns_tokens: int = 0,
         # DCN-v2 cross network
         num_cross_layers: int = 0,
         cross_low_rank: int = 0,
@@ -1791,10 +1789,6 @@ class PCVRHyFormer(nn.Module):
 
         # ================== NS Tokens Construction ==================
 
-        if user_int_ns_tokens is None:
-            user_int_ns_tokens = user_ns_tokens
-        if item_int_ns_tokens is None:
-            item_int_ns_tokens = item_ns_tokens
         if user_dense_ns_tokens <= 0:
             user_dense_ns_tokens = 1
 
@@ -1822,9 +1816,9 @@ class PCVRHyFormer(nn.Module):
         elif ns_tokenizer_type == 'rankmixer':
             # RankMixer paper style: all embeddings cat → split → project
             # 0 means auto: fall back to group count
-            if user_int_ns_tokens <= 0:
+            if user_int_ns_tokens is None or user_int_ns_tokens <= 0:
                 user_int_ns_tokens = len(user_ns_groups)
-            if item_int_ns_tokens <= 0:
+            if item_int_ns_tokens is None or item_int_ns_tokens <= 0:
                 item_int_ns_tokens = len(item_ns_groups)
             self.user_ns_tokenizer = RankMixerNSTokenizer(
                 feature_specs=user_int_feature_specs,

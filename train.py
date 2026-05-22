@@ -252,10 +252,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--item_int_ns_tokens', type=int, default=None,
                         help='Number of item integer NS tokens in rankmixer mode '
                              '(0 = automatically use the number of item integer groups)')
-    parser.add_argument('--user_ns_tokens', type=int, default=0,
-                        help=argparse.SUPPRESS)
-    parser.add_argument('--item_ns_tokens', type=int, default=0,
-                        help=argparse.SUPPRESS)
 
     # DCN-v2 cross network.
     parser.add_argument('--num_cross_layers', type=int, default=0,
@@ -330,10 +326,6 @@ def parse_args() -> argparse.Namespace:
                         help='AdamW weight decay for dense parameters')
 
     args = parser.parse_args()
-    if args.user_int_ns_tokens is None:
-        args.user_int_ns_tokens = args.user_ns_tokens
-    if args.item_int_ns_tokens is None:
-        args.item_int_ns_tokens = args.item_ns_tokens
 
     # Environment variables take precedence.
     args.data_dir = os.environ.get('TRAIN_DATA_PATH', args.data_dir)
