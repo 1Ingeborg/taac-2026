@@ -51,11 +51,6 @@ GROUP_DROPOUT: List[Dict[str, Any]] = [
         'p': 0.30,
         'features': [('item_int', 83), ('item_int', 84), ('item_int', 85)],
     },
-    {
-        'name': 'user_91_int_dense',
-        'p': 0.15,
-        'features': [('user_int', 91), ('user_dense', 91)],
-    },
 ]
 
 

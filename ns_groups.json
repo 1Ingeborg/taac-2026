@@ -5,12 +5,12 @@
 
   "_comment": "NS token groups for parquet data. Values are fids (the numeric suffix in column names, e.g. user_int_feats_{fid}); train.py converts them to schema entry indices at load time.",
   "_note_T": "T = num_queries * num_sequences + num_ns = 1*4 + (7+1+4) = 16. num_sequences=4 (seq_a/b/c/d). num_ns = 7 user_int groups + 1 user_dense token + 4 item_int groups = 12. d_model must be divisible by 16 (e.g. 64).",
-  "_note_user_dense": "All user dense features (fid 61/62/63/64/65/66/87/89/90/91, total_dim=918) are concatenated and projected to a single NS token. Not configured here.",
-  "_note_shared_fids": "Fids 62/63/64/65/66/89/90/91 appear in both user_int_feats and user_dense_feats. The int and float parts jointly describe the same underlying signal. The int parts are grouped via GroupNSTokenizer below; the float parts are included in the single user_dense NS token.",
+  "_note_user_dense": "All retained user dense features are concatenated and projected to a single NS token. Fids 87/89/90/91 are intentionally excluded by dataset.py.",
+  "_note_shared_fids": "Fids 62/63/64/65/66 appear in both retained user_int_feats and user_dense_feats. The int parts are grouped via GroupNSTokenizer below; the float parts are included in the single user_dense NS token.",
 
   "user_ns_groups": {
-    "U1": [1, 15],
-    "U2": [48, 49, 89, 90, 91],
+    "U1": [15],
+    "U2": [48, 49],
     "U3": [80],
     "U4": [51, 52, 53, 54, 86],
     "U5": [82, 92, 93],

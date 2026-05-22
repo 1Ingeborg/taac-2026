@@ -136,6 +136,8 @@ TIMESTAMP_ID_DIM = 3
 SECONDS_PER_HOUR = 60 * 60
 SECONDS_PER_DAY = 24 * SECONDS_PER_HOUR
 CHINA_TZ_OFFSET_SECONDS = 8 * SECONDS_PER_HOUR
+EXCLUDED_USER_INT_FIDS = {1, 89, 90, 91}
+EXCLUDED_USER_DENSE_FIDS = {87, 89, 90, 91}
 
 
 class PCVRParquetDataset(IterableDataset):
@@ -292,7 +294,9 @@ class PCVRParquetDataset(IterableDataset):
             raw = json.load(f)
 
         # ---- user_int: [[fid, vocab_size, dim], ...] ----
-        self._user_int_cols: List[List[int]] = raw['user_int']
+        self._user_int_cols: List[List[int]] = [
+            col for col in raw['user_int'] if col[0] not in EXCLUDED_USER_INT_FIDS
+        ]
         self.user_int_schema: FeatureSchema = FeatureSchema()
         self.user_int_vocab_sizes: List[int] = []
         for fid, vs, dim in self._user_int_cols:
@@ -308,7 +312,9 @@ class PCVRParquetDataset(IterableDataset):
             self.item_int_vocab_sizes.extend([vs] * dim)
 
         # ---- user_dense: [[fid, dim], ...] ----
-        self._user_dense_cols: List[List[int]] = raw['user_dense']
+        self._user_dense_cols: List[List[int]] = [
+            col for col in raw['user_dense'] if col[0] not in EXCLUDED_USER_DENSE_FIDS
+        ]
         self.user_dense_schema: FeatureSchema = FeatureSchema()
         for fid, dim in self._user_dense_cols:
             self.user_dense_schema.add(fid, dim)
