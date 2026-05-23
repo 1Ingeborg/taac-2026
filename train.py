@@ -116,13 +116,19 @@ def parse_args() -> argparse.Namespace:
                         help='Fraction of training Row Groups to use (takes the first N%)')
     parser.add_argument('--valid_ratio', type=float, default=0.0,
                         help='Fraction of all Row Groups used for validation (0 disables validation)')
+    parser.add_argument('--split_by_time', action='store_true', default=True,
+                        help='Split/select training Row Groups by timestamp order')
+    parser.add_argument('--no_split_by_time', dest='split_by_time', action='store_false',
+                        help='Use legacy Row-Group file order instead of timestamp order')
+    parser.add_argument('--train_tail', action='store_true', default=True,
+                        help='When --split_by_time is set, keep the latest train_ratio training rows')
+    parser.add_argument('--no_train_tail', dest='train_tail', action='store_false',
+                        help='When --split_by_time is set, keep the earliest train_ratio training rows')
+    parser.add_argument('--valid_gap_hours', type=float, default=0.0,
+                        help='Time gap in hours between training and validation when validation is enabled')
     parser.add_argument('--eval_every_n_steps', type=int, default=0,
                         help='Run validation every N steps '
                              '(0 = only at the end of each epoch)')
-    parser.add_argument('--sort_train_by_timestamp', action='store_true', default=True,
-                        help='Sort training Row Groups and rows by sample-level timestamp')
-    parser.add_argument('--no_sort_train_by_timestamp', dest='sort_train_by_timestamp', action='store_false',
-                        help='Disable sample-level timestamp sorting for training')
     parser.add_argument('--seq_max_lens', type=str,
                         default='seq_a:256,seq_b:256,seq_c:512,seq_d:512',
                         help='Per-domain sequence truncation, format: seq_d:256,seq_c:128')
@@ -383,7 +389,9 @@ def main() -> None:
         buffer_batches=args.buffer_batches,
         seed=args.seed,
         seq_max_lens=seq_max_lens,
-        sort_train_by_timestamp=args.sort_train_by_timestamp,
+        split_by_time=args.split_by_time,
+        train_tail=args.train_tail,
+        valid_gap_hours=args.valid_gap_hours,
     )
 
     # ---- NS groups ----

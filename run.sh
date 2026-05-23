@@ -14,6 +14,10 @@ python3 -u "${SCRIPT_DIR}/train.py" \
     --hash_bucket_size 100000 \
     --use_target_attention \
     --num_workers 8 \
+    --split_by_time \
+    --train_tail \
+    --valid_ratio 0.0 \
+    --valid_gap_hours 0.0 \
     --num_cross_layers 2 \
     --cross_low_rank 64 \
     --use_se_net \

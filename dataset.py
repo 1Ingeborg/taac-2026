@@ -159,6 +159,7 @@ class PCVRParquetDataset(IterableDataset):
         shuffle: bool = True,
         buffer_batches: int = 20,
         row_group_range: Optional[Tuple[int, int]] = None,
+        row_group_list: Optional[List[Tuple[str, int, int]]] = None,
         clip_vocab: bool = True,
         is_training: bool = True,
         sort_by_timestamp: bool = False,
@@ -176,6 +177,8 @@ class PCVRParquetDataset(IterableDataset):
             buffer_batches: shuffle buffer size in units of batches.
             row_group_range: ``(start, end)`` slice of Row Groups; ``None`` to
                 use all Row Groups.
+            row_group_list: explicit Row Group list ``[(file, rg_idx, n_rows), ...]``.
+                When set, it takes precedence over ``row_group_range``.
             clip_vocab: if True, map out-of-bound ids to the feature's final
                 anomaly bucket; if False, raise.
             is_training: if True, derive ``label`` from ``label_type == 2``;
@@ -206,13 +209,16 @@ class PCVRParquetDataset(IterableDataset):
         self._oob_stats: Dict[Tuple[str, int], Dict[str, int]] = {}
 
         # Build the list of Row Groups.
-        self._rg_list = []
-        for f in self._parquet_files:
-            pf = pq.ParquetFile(f)
-            for i in range(pf.metadata.num_row_groups):
-                self._rg_list.append((f, i, pf.metadata.row_group(i).num_rows))
+        if row_group_list is not None:
+            self._rg_list = list(row_group_list)
+        else:
+            self._rg_list = []
+            for f in self._parquet_files:
+                pf = pq.ParquetFile(f)
+                for i in range(pf.metadata.num_row_groups):
+                    self._rg_list.append((f, i, pf.metadata.row_group(i).num_rows))
 
-        if row_group_range is not None:
+        if row_group_list is None and row_group_range is not None:
             start, end = row_group_range
             self._rg_list = self._rg_list[start:end]
 
@@ -371,6 +377,24 @@ class PCVRParquetDataset(IterableDataset):
         if len(timestamps) == 0:
             return np.iinfo(np.int64).max
         return int(np.nanmin(timestamps))
+
+    @staticmethod
+    def _row_group_time_bounds(file_path: str, row_group_idx: int) -> Tuple[int, int]:
+        try:
+            table = pq.ParquetFile(file_path).read_row_group(
+                row_group_idx,
+                columns=['timestamp'],
+            )
+        except Exception:
+            return 0, 0
+        if table.num_rows == 0:
+            return 0, 0
+        timestamps = table.column(0).to_numpy(zero_copy_only=False)
+        if timestamps.dtype.kind == 'f':
+            timestamps = timestamps[~np.isnan(timestamps)]
+        if len(timestamps) == 0:
+            return 0, 0
+        return int(np.min(timestamps)), int(np.max(timestamps))
 
     def __iter__(self) -> Iterator[Dict[str, Any]]:
         worker_info = torch.utils.data.get_worker_info()
@@ -706,12 +730,6 @@ class PCVRParquetDataset(IterableDataset):
 
     def _convert_batch(self, batch: "pa.RecordBatch") -> Dict[str, Any]:
         """Convert an Arrow RecordBatch into a training-ready dict of tensors."""
-        if self.sort_by_timestamp and batch.num_rows > 1:
-            raw_ts = batch.column(self._col_idx['timestamp']).to_numpy().astype(np.int64)
-            order = np.argsort(raw_ts, kind='stable')
-            if not np.all(order == np.arange(batch.num_rows)):
-                batch = batch.take(pa.array(order))
-
         B = batch.num_rows
 
         # ---- meta ----
@@ -888,7 +906,6 @@ def get_pcvr_data(
     num_workers: int = 16,
     buffer_batches: int = 20,
     shuffle_train: bool = True,
-    sort_train_by_timestamp: bool = True,
     seed: int = 42,
     clip_vocab: bool = True,
     seq_max_lens: Optional[Dict[str, int]] = None,
@@ -896,8 +913,10 @@ def get_pcvr_data(
 ) -> Tuple[DataLoader, Optional[DataLoader], PCVRParquetDataset]:
     """Create train / valid DataLoaders from raw multi-column Parquet files.
 
-    The validation split is taken as the last ``valid_ratio`` fraction of Row
-    Groups (in the file order returned by ``glob``).
+    When ``split_by_time=True``, Row Groups are sorted by maximum timestamp and
+    training data is selected with the same ``train_ratio`` / ``train_tail``
+    semantics as the 0522_v3 recipe. Validation can still be disabled with
+    ``valid_ratio=0``.
 
     Returns:
         A tuple ``(train_loader, valid_loader, train_dataset)``. The third
@@ -906,6 +925,9 @@ def get_pcvr_data(
         the model.
     """
     random.seed(seed)
+    split_by_time = kwargs.pop('split_by_time', True)
+    train_tail = kwargs.pop('train_tail', True)
+    valid_gap_hours = kwargs.pop('valid_gap_hours', 0.0)
 
     import glob as _glob
     pq_files = sorted(_glob.glob(os.path.join(data_dir, '*.parquet')))
@@ -917,35 +939,117 @@ def get_pcvr_data(
             rg_info.append((f, i, pf.metadata.row_group(i).num_rows))
     total_rgs = len(rg_info)
 
-    n_valid_rgs = int(total_rgs * valid_ratio)
-    n_train_rgs = total_rgs - n_valid_rgs
-    if n_train_rgs <= 0:
-        raise ValueError(
-            f"valid_ratio={valid_ratio} leaves no training Row Groups "
-            f"(total_rgs={total_rgs})"
+    valid_loader: Optional[DataLoader] = None
+    if split_by_time:
+        rg_time_info = []
+        for f, i, n_rows in rg_info:
+            min_ts, max_ts = PCVRParquetDataset._row_group_time_bounds(f, i)
+            rg_time_info.append((f, i, n_rows, min_ts, max_ts))
+
+        rg_time_info.sort(key=lambda x: (x[4] if x[4] > 0 else -1, x[0], x[1]))
+        total_rows = sum(r[2] for r in rg_time_info)
+        n_valid_rows = int(total_rows * valid_ratio)
+
+        if n_valid_rows > 0:
+            cum_rows = 0
+            valid_start_idx = total_rgs
+            for idx in range(total_rgs - 1, -1, -1):
+                cum_rows += rg_time_info[idx][2]
+                if cum_rows >= n_valid_rows:
+                    valid_start_idx = idx
+                    break
+
+            gap_seconds = int(valid_gap_hours * 3600)
+            if gap_seconds > 0 and valid_start_idx > 0:
+                valid_min_ts = rg_time_info[valid_start_idx][4]
+                gap_end_idx = valid_start_idx
+                for idx in range(valid_start_idx - 1, -1, -1):
+                    rg_max_ts = rg_time_info[idx][4]
+                    if valid_min_ts - rg_max_ts < gap_seconds:
+                        gap_end_idx = idx
+                    else:
+                        break
+                valid_start_idx = gap_end_idx
+        else:
+            valid_start_idx = total_rgs
+
+        candidate_train_rg_info = rg_time_info[:valid_start_idx]
+        candidate_train_rows = sum(r[2] for r in candidate_train_rg_info)
+        if candidate_train_rows <= 0:
+            raise ValueError(
+                f"valid_ratio={valid_ratio} leaves no training rows "
+                f"(total_rows={total_rows})"
+            )
+
+        if train_ratio < 1.0:
+            n_train_rows_target = max(1, int(candidate_train_rows * train_ratio))
+            if train_tail:
+                cum_rows = 0
+                train_start_idx = valid_start_idx
+                for idx in range(valid_start_idx - 1, -1, -1):
+                    cum_rows += rg_time_info[idx][2]
+                    if cum_rows >= n_train_rows_target:
+                        train_start_idx = idx
+                        break
+                train_rg_info = rg_time_info[train_start_idx:valid_start_idx]
+            else:
+                cum_rows = 0
+                train_end_idx = 0
+                for idx in range(valid_start_idx):
+                    cum_rows += rg_time_info[idx][2]
+                    if cum_rows >= n_train_rows_target:
+                        train_end_idx = idx + 1
+                        break
+                train_rg_info = rg_time_info[:train_end_idx]
+        else:
+            train_rg_info = candidate_train_rg_info
+
+        valid_rg_info = rg_time_info[valid_start_idx:] if n_valid_rows > 0 else []
+        train_rg_list = [(r[0], r[1], r[2]) for r in train_rg_info]
+        valid_rg_list = [(r[0], r[1], r[2]) for r in valid_rg_info]
+        train_rows = sum(r[2] for r in train_rg_list)
+        valid_rows = sum(r[2] for r in valid_rg_list)
+
+        logging.info(
+            f"Time-based train split: train={len(train_rg_list)} RG ({train_rows} rows), "
+            f"valid={len(valid_rg_list)} RG ({valid_rows} rows), "
+            f"train_ts_range=[{train_rg_info[0][4] if train_rg_info else 0}, "
+            f"{train_rg_info[-1][4] if train_rg_info else 0}], "
+            f"valid_disabled={n_valid_rows == 0}, train_tail={train_tail}"
         )
 
-    # train_ratio: use only the first N% of the training Row Groups.
-    if train_ratio < 1.0:
-        n_train_rgs = max(1, int(n_train_rgs * train_ratio))
-        logging.info(f"train_ratio={train_ratio}: using {n_train_rgs} train Row Groups")
+        train_row_group_list = train_rg_list
+        valid_row_group_list = valid_rg_list
+    else:
+        n_valid_rgs = int(total_rgs * valid_ratio)
+        n_train_rgs = total_rgs - n_valid_rgs
+        if n_train_rgs <= 0:
+            raise ValueError(
+                f"valid_ratio={valid_ratio} leaves no training Row Groups "
+                f"(total_rgs={total_rgs})"
+            )
 
-    train_rows = sum(r[2] for r in rg_info[:n_train_rgs])
-    valid_rows = sum(r[2] for r in rg_info[n_train_rgs:])
+        if train_ratio < 1.0:
+            n_train_rgs = max(1, int(n_train_rgs * train_ratio))
+            logging.info(f"train_ratio={train_ratio}: using {n_train_rgs} train Row Groups")
 
-    logging.info(f"Row Group split: {n_train_rgs} train ({train_rows} rows), "
-                 f"{n_valid_rgs} valid ({valid_rows} rows)")
+        train_row_group_list = rg_info[:n_train_rgs]
+        valid_row_group_list = rg_info[n_train_rgs:] if n_valid_rgs > 0 else []
+        train_rows = sum(r[2] for r in train_row_group_list)
+        valid_rows = sum(r[2] for r in valid_row_group_list)
+
+        logging.info(f"Row Group split: {len(train_row_group_list)} train ({train_rows} rows), "
+                     f"{len(valid_row_group_list)} valid ({valid_rows} rows)")
 
     train_dataset = PCVRParquetDataset(
         parquet_path=data_dir,
         schema_path=schema_path,
         batch_size=batch_size,
         seq_max_lens=seq_max_lens,
-        shuffle=shuffle_train and not sort_train_by_timestamp,
+        shuffle=shuffle_train,
         buffer_batches=buffer_batches,
-        row_group_range=(0, n_train_rgs),
+        row_group_list=train_row_group_list,
         clip_vocab=clip_vocab,
-        sort_by_timestamp=sort_train_by_timestamp,
     )
 
     use_cuda = torch.cuda.is_available()
@@ -959,8 +1063,7 @@ def get_pcvr_data(
         num_workers=num_workers, pin_memory=use_cuda, **_train_kw,
     )
 
-    valid_loader: Optional[DataLoader] = None
-    if n_valid_rgs > 0:
+    if valid_row_group_list:
         valid_dataset = PCVRParquetDataset(
             parquet_path=data_dir,
             schema_path=schema_path,
@@ -968,7 +1071,7 @@ def get_pcvr_data(
             seq_max_lens=seq_max_lens,
             shuffle=False,
             buffer_batches=0,
-            row_group_range=(n_train_rgs, total_rgs),
+            row_group_list=valid_row_group_list,
             clip_vocab=clip_vocab,
         )
         valid_loader = DataLoader(
