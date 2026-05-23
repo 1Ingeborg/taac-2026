@@ -26,39 +26,6 @@ USER_DENSE_PAIR_START = 256
 USER_DENSE_PAIR_END = 568
 
 
-HIGH_MISSING_FEATURE_DROPOUT: Dict[str, Dict[int, float]] = {
-    # High-missing user categorical/list features from EDA. Values are dropped
-    # to the existing 0 missing/padding bucket during training only.
-    'user_int': {
-        99: 0.30,
-        100: 0.30,
-        101: 0.35,
-        102: 0.35,
-        103: 0.35,
-        109: 0.30,
-        86: 0.20,
-        96: 0.20,
-        60: 0.20,
-        94: 0.15,
-        108: 0.15,
-    },
-}
-
-
-GROUP_DROPOUT: List[Dict[str, Any]] = [
-    {
-        'name': 'item_int_83_84_85',
-        'p': 0.30,
-        'features': [('item_int', 83), ('item_int', 84), ('item_int', 85)],
-    },
-    {
-        'name': 'user_91_int_dense',
-        'p': 0.15,
-        'features': [('user_int', 91), ('user_dense', 91)],
-    },
-]
-
-
 # ═══════════════════════════════════════════════════════════════════════════════
 # Rotary Position Embedding (RoPE)
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1767,9 +1734,7 @@ class PCVRHyFormer(nn.Module):
             user_int_feature_ids=user_int_feature_ids,
             item_int_feature_ids=item_int_feature_ids,
             user_dense_feature_specs=user_dense_feature_specs,
-            dropout_cfg=(HIGH_MISSING_FEATURE_DROPOUT
-                         if high_missing_feature_dropout is None
-                         else high_missing_feature_dropout),
+            dropout_cfg=({} if high_missing_feature_dropout is None else high_missing_feature_dropout),
         )
         self._group_dropout_spans = self._build_group_dropout_spans(
             user_int_feature_specs=user_int_feature_specs,
@@ -1777,7 +1742,7 @@ class PCVRHyFormer(nn.Module):
             user_int_feature_ids=user_int_feature_ids,
             item_int_feature_ids=item_int_feature_ids,
             user_dense_feature_specs=user_dense_feature_specs,
-            group_cfg=GROUP_DROPOUT if group_dropout is None else group_dropout,
+            group_cfg=[] if group_dropout is None else group_dropout,
         )
         if self._feature_dropout_spans or self._group_dropout_spans:
             logging.info(
