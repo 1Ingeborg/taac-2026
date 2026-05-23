@@ -23,8 +23,6 @@ from dataset import (
     FeatureSchema,
     get_pcvr_data,
     NUM_TIME_BUCKETS,
-    SEQ_TIME_CYCLE_DIM,
-    TIMESTAMP_ID_DIM,
 )
 from model import PCVRHyFormer
 from trainer import PCVRHyFormerRankingTrainer
@@ -80,8 +78,6 @@ def parse_args() -> argparse.Namespace:
                         help='Checkpoint output directory (env: TRAIN_CKPT_PATH)')
     parser.add_argument('--log_dir', type=str, default=None,
                         help='Log directory (env: TRAIN_LOG_PATH)')
-    parser.add_argument('--tf_events_dir', type=str, default=None,
-                        help='TensorBoard event output directory (env: TRAIN_TF_EVENTS_PATH)')
 
     # Training hyperparameters.
     parser.add_argument('--batch_size', type=int, default=256,
@@ -115,17 +111,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--train_ratio', type=float, default=1.0,
                         help='Fraction of training Row Groups to use (takes the first N%)')
     parser.add_argument('--valid_ratio', type=float, default=0.0,
-                        help='Fraction of all Row Groups used for validation (0 disables validation)')
-    parser.add_argument('--split_by_time', action='store_true', default=True,
-                        help='Split/select training Row Groups by timestamp order')
-    parser.add_argument('--no_split_by_time', dest='split_by_time', action='store_false',
-                        help='Use legacy Row-Group file order instead of timestamp order')
+                        help='Fraction of all Row Groups used for validation (takes the tail)')
+    parser.add_argument('--split_by_time', action='store_true', default=False,
+                        help='Split train/valid by timestamp. '
+                             'Validation set uses the latest data. (default: False)')
     parser.add_argument('--train_tail', action='store_true', default=True,
-                        help='When --split_by_time is set, keep the latest train_ratio training rows')
-    parser.add_argument('--no_train_tail', dest='train_tail', action='store_false',
-                        help='When --split_by_time is set, keep the earliest train_ratio training rows')
-    parser.add_argument('--valid_gap_hours', type=float, default=0.0,
-                        help='Time gap in hours between training and validation when validation is enabled')
+                        help='When --split_by_time is set, take training data from '
+                             'the tail (closest to validation period). (default: True)')
+    parser.add_argument('--valid_gap_hours', type=float, default=1.0,
+                        help='Time gap (in hours) between training and validation data. '
+                             'Only effective when --split_by_time is set. '
+                             'Row Groups within this gap are discarded. (default: 1.0)')
     parser.add_argument('--eval_every_n_steps', type=int, default=0,
                         help='Run validation every N steps '
                              '(0 = only at the end of each epoch)')
@@ -134,11 +130,11 @@ def parse_args() -> argparse.Namespace:
                         help='Per-domain sequence truncation, format: seq_d:256,seq_c:128')
 
     # Model hyperparameters.
-    parser.add_argument('--d_model', type=int, default=96,
+    parser.add_argument('--d_model', type=int, default=64,
                         help='Backbone hidden dimension (output size of each block)')
     parser.add_argument('--emb_dim', type=int, default=64,
                         help='Per-Embedding-table dimension (before projection)')
-    parser.add_argument('--num_queries', type=int, default=4,
+    parser.add_argument('--num_queries', type=int, default=1,
                         help='Number of Query tokens generated independently per sequence domain')
     parser.add_argument('--num_hyformer_blocks', type=int, default=2,
                         help='Number of stacked MultiSeqHyFormerBlock layers')
@@ -171,18 +167,6 @@ def parse_args() -> argparse.Namespace:
                              'dataset.BUCKET_BOUNDARIES; this flag is a pure on/off switch.')
     parser.add_argument('--no_time_buckets', dest='use_time_buckets', action='store_false',
                         help='Disable the time-bucket embedding')
-    parser.add_argument('--use_seq_time_cycles', action='store_true', default=True,
-                        help='Enable token-level hour/day/month/weekend features for sequence timestamps')
-    parser.add_argument('--no_seq_time_cycles', dest='use_seq_time_cycles', action='store_false',
-                        help='Disable token-level sequence time cycle features')
-    parser.add_argument('--use_timestamp_cycles', action='store_true', default=False,
-                        help='Enable sample-level hour/day/month/weekend features for row timestamps')
-    parser.add_argument('--no_timestamp_cycles', dest='use_timestamp_cycles', action='store_false',
-                        help='Disable sample-level timestamp cycle features')
-    parser.add_argument('--use_timestamp_id_embeddings', action='store_true', default=True,
-                        help='Enable sample-level hour/day/month categorical embeddings for row timestamps')
-    parser.add_argument('--no_timestamp_id_embeddings', dest='use_timestamp_id_embeddings', action='store_false',
-                        help='Disable sample-level timestamp categorical embeddings')
     parser.add_argument('--rank_mixer_mode', type=str, default='full',
                         choices=['full', 'ffn_only', 'none'],
                         help='RankMixerBlock mode: '
@@ -304,20 +288,6 @@ def parse_args() -> argparse.Namespace:
                         action='store_false',
                         help='Disable NS output fusion (default)')
 
-    # Temporal Attention Bias.
-    parser.add_argument('--use_temporal_bias', action='store_true', default=False,
-                        help='Enable per-head temporal decay bias in cross-attention')
-    parser.add_argument('--no_temporal_bias', dest='use_temporal_bias',
-                        action='store_false',
-                        help='Disable temporal attention bias (default)')
-
-    # Inter-event time gap.
-    parser.add_argument('--use_time_gap', action='store_true', default=False,
-                        help='Enable inter-event time gap embedding in sequences')
-    parser.add_argument('--no_time_gap', dest='use_time_gap',
-                        action='store_false',
-                        help='Disable inter-event time gap (default)')
-
     # Training tricks.
     parser.add_argument('--warmup_steps', type=int, default=0,
                         help='Number of linear LR warmup steps (0 = no warmup)')
@@ -338,9 +308,7 @@ def parse_args() -> argparse.Namespace:
     args.data_dir = os.environ.get('TRAIN_DATA_PATH', args.data_dir)
     args.ckpt_dir = os.environ.get('TRAIN_CKPT_PATH', args.ckpt_dir)
     args.log_dir = os.environ.get('TRAIN_LOG_PATH', args.log_dir)
-    args.tf_events_dir = os.environ.get('TRAIN_TF_EVENTS_PATH', args.tf_events_dir)
-    if args.tf_events_dir is None and args.log_dir is not None:
-        args.tf_events_dir = os.path.join(args.log_dir, 'tf_events')
+    args.tf_events_dir = os.environ.get('TRAIN_TF_EVENTS_PATH')
 
     return args
 
@@ -424,9 +392,6 @@ def main() -> None:
         "seq_vocab_sizes": pcvr_dataset.seq_domain_vocab_sizes,
         "user_ns_groups": user_ns_groups,
         "item_ns_groups": item_ns_groups,
-        "user_int_feature_ids": pcvr_dataset.user_int_schema.feature_ids,
-        "item_int_feature_ids": pcvr_dataset.item_int_schema.feature_ids,
-        "user_dense_feature_specs": pcvr_dataset.user_dense_schema.entries,
         "d_model": args.d_model,
         "emb_dim": args.emb_dim,
         "num_queries": args.num_queries,
@@ -439,10 +404,6 @@ def main() -> None:
         "seq_causal": args.seq_causal,
         "action_num": args.action_num,
         "num_time_buckets": NUM_TIME_BUCKETS if args.use_time_buckets else 0,
-        "seq_time_cycle_dim": SEQ_TIME_CYCLE_DIM if args.use_seq_time_cycles else 0,
-        "timestamp_cycle_dim": SEQ_TIME_CYCLE_DIM if args.use_timestamp_cycles else 0,
-        "timestamp_id_dim": TIMESTAMP_ID_DIM if args.use_timestamp_id_embeddings else 0,
-        "num_time_gap_buckets": NUM_TIME_BUCKETS if args.use_time_gap else 0,
         "rank_mixer_mode": args.rank_mixer_mode,
         "use_rope": args.use_rope,
         "rope_base": args.rope_base,
@@ -459,8 +420,6 @@ def main() -> None:
         "use_target_attention": args.use_target_attention,
         "use_ns_self_attn": args.use_ns_self_attn,
         "use_ns_output_fusion": args.use_ns_output_fusion,
-        "use_temporal_bias": args.use_temporal_bias,
-        "use_time_gap": args.use_time_gap,
         "user_sparse_dense_pair_specs": build_user_sparse_dense_pair_specs(
             pcvr_dataset.user_int_schema,
             pcvr_dataset.user_dense_schema,
@@ -493,15 +452,6 @@ def main() -> None:
         "hidden": args.d_model,
     }
 
-    train_config = vars(args).copy()
-    train_config.update({
-        "num_time_buckets": model_args["num_time_buckets"],
-        "seq_time_cycle_dim": model_args["seq_time_cycle_dim"],
-        "timestamp_cycle_dim": model_args["timestamp_cycle_dim"],
-        "timestamp_id_dim": model_args["timestamp_id_dim"],
-        "num_time_gap_buckets": model_args["num_time_gap_buckets"],
-    })
-
     trainer = PCVRHyFormerRankingTrainer(
         model=model,
         train_loader=train_loader,
@@ -523,7 +473,7 @@ def main() -> None:
         schema_path=schema_path,
         ns_groups_path=args.ns_groups_json if args.ns_groups_json and os.path.exists(args.ns_groups_json) else None,
         eval_every_n_steps=args.eval_every_n_steps,
-        train_config=train_config,
+        train_config=vars(args),
         warmup_steps=args.warmup_steps,
         lr_schedule=args.lr_schedule,
         ema_decay=args.ema_decay,

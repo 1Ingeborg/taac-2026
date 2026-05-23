@@ -195,8 +195,9 @@ class EarlyStopping:
             self.best_score = score
             self.best_extra_metrics = extra_metrics
             self.best_saved_score = 0.0
-            self.save_checkpoint(score, model)
-            self.best_model = copy.deepcopy(model.state_dict())
+            if model is not None:
+                self.save_checkpoint(score, model)
+                self.best_model = copy.deepcopy(model.state_dict())
         elif self._is_not_improved(score):
             self.counter += 1
             logging.info(f'{self.label}earlyStopping counter: {self.counter} / {self.patience}')
@@ -205,9 +206,10 @@ class EarlyStopping:
         else:
             logging.info(f'{self.label}earlyStopping counter reset!')
             self.best_score = score
-            self.best_model = copy.deepcopy(model.state_dict())
             self.best_extra_metrics = extra_metrics
-            self.save_checkpoint(score, model)
+            if model is not None:
+                self.best_model = copy.deepcopy(model.state_dict())
+                self.save_checkpoint(score, model)
             self.counter = 0
 
     def save_checkpoint(self, score: float, model: nn.Module) -> None:

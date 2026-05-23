@@ -6,7 +6,6 @@ uses pointwise BCE / Focal loss and evaluates Binary AUC + binary logloss.
 
 import os
 import math
-import glob
 import shutil
 import logging
 from contextlib import nullcontext
@@ -22,7 +21,6 @@ from sklearn.metrics import roc_auc_score
 
 from utils import sigmoid_focal_loss, EarlyStopping, ModelEMA
 from model import ModelInput
-from dataset import SEQ_TIME_CYCLE_DIM, TIMESTAMP_ID_DIM
 
 
 class PCVRHyFormerRankingTrainer:
@@ -226,40 +224,18 @@ class PCVRHyFormerRankingTrainer:
         diffs = pos_logits.unsqueeze(1) - neg_logits.unsqueeze(0)
         return F.softplus(-diffs).mean()
 
-    @staticmethod
-    def _format_metric_for_dir(value: float) -> str:
-        """Format a metric value for stable, filesystem-safe checkpoint names."""
-        if math.isfinite(value):
-            return f"{value:.6f}"
-        return str(value).replace("-", "neg")
-
-    def _build_metric_suffix(self, val_auc: float, val_logloss: float) -> str:
-        return (
-            f"auc={self._format_metric_for_dir(val_auc)}."
-            f"logloss={self._format_metric_for_dir(val_logloss)}"
-        )
-
-    def _build_epoch_dir_name(
-        self,
-        epoch: int,
-        global_step: int,
-        val_auc: float,
-        val_logloss: float,
-    ) -> str:
-        """Build an epoch checkpoint directory name.
-
-        Example:
-            ``epoch3.global_step2500.layer=2.head=4.hidden=64.auc=0.812345.logloss=0.456789``.
+    def _build_step_dir_name(self, global_step: int, is_best: bool = False) -> str:
+        """Build a checkpoint sub-directory name such as
+        ``global_step2500.layer=2.head=4.hidden=64[.best_model]``.
         """
-        parts = [f"epoch{epoch}", f"global_step{global_step}"]
+        parts = [f"global_step{global_step}"]
         for key in ("layer", "head", "hidden"):
             if key in self.ckpt_params:
                 parts.append(f"{key}={self.ckpt_params[key]}")
-        parts.append(self._build_metric_suffix(val_auc, val_logloss))
-        return ".".join(parts)
-
-    def _build_best_dir_name(self, val_auc: float, val_logloss: float) -> str:
-        return f"best_model.{self._build_metric_suffix(val_auc, val_logloss)}"
+        name = ".".join(parts)
+        if is_best:
+            name += ".best_model"
+        return name
 
     def _write_sidecar_files(self, ckpt_dir: str) -> None:
         """Write sidecar files next to a ``model.pt``.
@@ -303,53 +279,32 @@ class PCVRHyFormerRankingTrainer:
             with open(os.path.join(ckpt_dir, 'train_config.json'), 'w') as f:
                 json.dump(cfg_to_dump, f, indent=2)
 
-    def _save_epoch_checkpoint(
+    def _save_step_checkpoint(
         self,
-        epoch: int,
         global_step: int,
-        val_auc: float,
-        val_logloss: float,
+        is_best: bool = False,
+        skip_model_file: bool = False,
     ) -> str:
-        """Save ``model.pt`` plus sidecar files under an epoch sub-dir.
+        """Save ``model.pt`` plus sidecar files under a ``global_step`` sub-dir.
 
         Args:
-            epoch: current epoch number used to name the directory.
             global_step: current global step used to name the directory.
-            val_auc: validation AUC included in the directory name.
-            val_logloss: validation logloss included in the directory name.
+            is_best: whether this is a new-best checkpoint.
+            skip_model_file: if True, skip writing ``model.pt`` (because the
+                caller, e.g. EarlyStopping, has already persisted it to the
+                same path). Sidecar files are still (re)written.
 
         Returns:
             The absolute path of the checkpoint directory.
         """
-        dir_name = self._build_epoch_dir_name(epoch, global_step, val_auc, val_logloss)
+        dir_name = self._build_step_dir_name(global_step, is_best=is_best)
         ckpt_dir = os.path.join(self.save_dir, dir_name)
         os.makedirs(ckpt_dir, exist_ok=True)
-        torch.save(self.model.state_dict(), os.path.join(ckpt_dir, "model.pt"))
+        if not skip_model_file:
+            torch.save(self.model.state_dict(), os.path.join(ckpt_dir, "model.pt"))
         self._write_sidecar_files(ckpt_dir)
         logging.info(f"Saved checkpoint to {ckpt_dir}/model.pt")
         return ckpt_dir
-
-    def _write_best_sidecars(self, best_dir: str) -> None:
-        """Write sidecars next to the single best-model checkpoint.
-
-        ``EarlyStopping`` writes ``model.pt`` itself; this method keeps the
-        directory self-contained for Evaluation/infer.py.
-        """
-        self._write_sidecar_files(best_dir)
-        logging.info(f"Saved best checkpoint sidecars to {best_dir}")
-
-    def _remove_stale_best_dirs(self) -> None:
-        """Delete stale best-model dirs before writing the new best checkpoint."""
-        patterns = [
-            os.path.join(self.save_dir, "best_model"),
-            os.path.join(self.save_dir, "best_model.auc=*.logloss=*"),
-            os.path.join(self.save_dir, "*.best_model"),
-        ]
-        for pattern in patterns:
-            for old_dir in glob.glob(pattern):
-                if os.path.isdir(old_dir):
-                    shutil.rmtree(old_dir)
-                    logging.info(f"Removed stale best_model dir: {old_dir}")
 
     def _batch_to_device(self, batch: Dict[str, Any]) -> Dict[str, Any]:
         """Move all tensors in ``batch`` to ``self.device`` (``non_blocking=True``,
@@ -365,51 +320,54 @@ class PCVRHyFormerRankingTrainer:
 
     def _handle_validation_result(
         self,
-        epoch: int,
         total_step: int,
         val_auc: float,
         val_logloss: float,
     ) -> None:
-        """Persist a new-best checkpoint atomically.
+        """Persist *every* validation checkpoint plus a special best-model link.
 
-        When EMA is enabled, checkpoints are saved with EMA (shadow) weights
-        so the deployed model benefits from the smoothed parameters.
+        Behaviour:
+
+        1. Always save the current model state under
+           ``global_stepN/model.pt`` so that *all* checkpoints are kept.
+        2. Run ``EarlyStopping`` so that the best-score tracking is updated.
+        3. When a new best is confirmed, additionally save (or overwrite) the
+           best-model checkpoint under ``global_stepN.best_model/model.pt``.
+           Stale ``*.best_model`` directories are **not** removed, preserving
+           the full history of best checkpoints as well.
+
+        When EMA is enabled, best-model checkpoints are saved with EMA (shadow)
+        weights so the deployed model benefits from the smoothed parameters.
         """
+        # 1. Save the regular step checkpoint regardless of whether this is
+        #    the best model seen so far.
+        self._save_step_checkpoint(total_step, is_best=False)
+
+        # 2. Update EarlyStopping internal state.  We call it with
+        #    ``model=None`` because we have already persisted the model above
+        #    and we do not want EarlyStopping to overwrite our checkpoint.
         old_best = self.early_stopping.best_score
-        is_likely_new_best = (
-            old_best is None
-            or val_auc > old_best + self.early_stopping.delta
-        )
-        if not is_likely_new_best:
-            self.early_stopping(val_auc, self.model, {
-                "best_val_AUC": val_auc,
-                "best_val_logloss": val_logloss,
-            })
-            return
-
-        best_dir = os.path.join(
-            self.save_dir,
-            self._build_best_dir_name(val_auc, val_logloss),
-        )
-        self.early_stopping.checkpoint_path = os.path.join(best_dir, "model.pt")
-        self._remove_stale_best_dirs()
-
-        # Save EMA weights if available (better generalization)
-        if self.ema is not None:
-            self.ema.apply_shadow(self.model)
-
-        self.early_stopping(val_auc, self.model, {
+        self.early_stopping(val_auc, None, {
             "best_val_AUC": val_auc,
             "best_val_logloss": val_logloss,
         })
 
-        if self.ema is not None:
-            self.ema.restore(self.model)
+        # 3. If this step produced a new best, also emit a ``.best_model``
+        #    checkpoint so that downstream tools can locate the best epoch
+        #    without scanning the entire directory tree.
+        is_new_best = self.early_stopping.best_score != old_best
+        if is_new_best:
+            # Save EMA weights if available (better generalization)
+            if self.ema is not None:
+                self.ema.apply_shadow(self.model)
 
-        if self.early_stopping.best_score != old_best and os.path.exists(
-            self.early_stopping.checkpoint_path
-        ):
-            self._write_best_sidecars(best_dir)
+            best_dir = self._save_step_checkpoint(total_step, is_best=True)
+            torch.save(self.model.state_dict(), os.path.join(best_dir, "model.pt"))
+
+            if self.ema is not None:
+                self.ema.restore(self.model)
+
+            logging.info(f"New best AUC {val_auc:.6f} at step {total_step}")
 
     def train(self) -> None:
         """Main training loop: iterates over epochs, performs step-level and
@@ -437,7 +395,7 @@ class PCVRHyFormerRankingTrainer:
 
                 train_pbar.set_postfix({"loss": f"{loss:.4f}"})
 
-                # Step-level validation (only when a validation loader exists).
+                # Step-level validation (only when eval_every_n_steps > 0).
                 if (
                     self.valid_loader is not None
                     and self.eval_every_n_steps > 0
@@ -454,7 +412,7 @@ class PCVRHyFormerRankingTrainer:
                         self.writer.add_scalar('AUC/valid', val_auc, total_step)
                         self.writer.add_scalar('LogLoss/valid', val_logloss, total_step)
 
-                    self._handle_validation_result(epoch, total_step, val_auc, val_logloss)
+                    self._handle_validation_result(total_step, val_auc, val_logloss)
 
                     if self.early_stopping.early_stop:
                         logging.info(f"Early stopping at step {total_step}")
@@ -463,8 +421,8 @@ class PCVRHyFormerRankingTrainer:
             logging.info(f"Epoch {epoch}, Average Loss: {loss_sum / len(self.train_loader)}")
 
             if self.valid_loader is None:
-                logging.info("Validation disabled; saving train-only epoch checkpoint")
-                self._save_epoch_checkpoint(epoch, total_step, float('nan'), float('nan'))
+                logging.info("Validation disabled; saving train-only checkpoint")
+                self._save_step_checkpoint(total_step, is_best=False)
             else:
                 val_auc, val_logloss = self.evaluate(epoch=epoch)
                 self.model.train()
@@ -476,8 +434,7 @@ class PCVRHyFormerRankingTrainer:
                     self.writer.add_scalar('AUC/valid', val_auc, total_step)
                     self.writer.add_scalar('LogLoss/valid', val_logloss, total_step)
 
-                self._save_epoch_checkpoint(epoch, total_step, val_auc, val_logloss)
-                self._handle_validation_result(epoch, total_step, val_auc, val_logloss)
+                self._handle_validation_result(total_step, val_auc, val_logloss)
 
                 if self.early_stopping.early_stop:
                     logging.info(f"Early stopping at epoch {epoch}")
@@ -520,39 +477,20 @@ class PCVRHyFormerRankingTrainer:
         seq_lens: Dict[str, torch.Tensor] = {}
         seq_time_buckets: Dict[str, torch.Tensor] = {}
         seq_time_cycles: Dict[str, torch.Tensor] = {}
-        seq_time_gap_buckets: Dict[str, torch.Tensor] = {}
         for domain in seq_domains:
             seq_data[domain] = device_batch[domain]
             seq_lens[domain] = device_batch[f'{domain}_len']
-            B = device_batch[domain].shape[0]
-            L = device_batch[domain].shape[2]
-            seq_time_buckets[domain] = device_batch.get(
-                f'{domain}_time_bucket',
-                torch.zeros(B, L, dtype=torch.long, device=self.device))
-            seq_time_cycles[domain] = device_batch.get(
-                f'{domain}_time_cycle',
-                torch.zeros(B, L, SEQ_TIME_CYCLE_DIM, dtype=torch.float, device=self.device))
-            seq_time_gap_buckets[domain] = device_batch.get(
-                f'{domain}_time_gap_bucket',
-                torch.zeros(B, L, dtype=torch.long, device=self.device))
+            seq_time_buckets[domain] = device_batch[f'{domain}_time_bucket']
+            seq_time_cycles[domain] = device_batch[f'{domain}_time_cycle']
         return ModelInput(
             user_int_feats=device_batch['user_int_feats'],
             item_int_feats=device_batch['item_int_feats'],
             user_dense_feats=device_batch['user_dense_feats'],
             item_dense_feats=device_batch['item_dense_feats'],
-            timestamp_ids=device_batch.get(
-                'timestamp_ids',
-                torch.zeros(device_batch['user_int_feats'].shape[0], TIMESTAMP_ID_DIM,
-                            dtype=torch.long, device=self.device)),
-            timestamp_cycles=device_batch.get(
-                'timestamp_cycle',
-                torch.zeros(device_batch['user_int_feats'].shape[0], SEQ_TIME_CYCLE_DIM,
-                            dtype=torch.float, device=self.device)),
             seq_data=seq_data,
             seq_lens=seq_lens,
             seq_time_buckets=seq_time_buckets,
             seq_time_cycles=seq_time_cycles,
-            seq_time_gap_buckets=seq_time_gap_buckets,
         )
 
     def _train_step(self, batch: Dict[str, Any]) -> float:

@@ -5,7 +5,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from typing import Any, Dict, List, NamedTuple, Tuple, Optional, Union
+from typing import List, NamedTuple, Tuple, Optional, Union
 
 
 class ModelInput(NamedTuple):
@@ -13,13 +13,10 @@ class ModelInput(NamedTuple):
     item_int_feats: torch.Tensor
     user_dense_feats: torch.Tensor
     item_dense_feats: torch.Tensor
-    timestamp_ids: torch.Tensor  # tensor [B, 3] = hour/day/month ids
-    timestamp_cycles: torch.Tensor  # tensor [B, C]
     seq_data: dict        # {domain: tensor [B, S, L]}
     seq_lens: dict        # {domain: tensor [B]}
     seq_time_buckets: dict  # {domain: tensor [B, L]}
     seq_time_cycles: dict  # {domain: tensor [B, L, C]}
-    seq_time_gap_buckets: dict  # {domain: tensor [B, L]}
 
 
 USER_DENSE_PAIR_START = 256
@@ -234,7 +231,6 @@ class RoPEMultiheadAttention(nn.Module):
         q_rope_cos: Optional[torch.Tensor] = None,
         q_rope_sin: Optional[torch.Tensor] = None,
         need_weights: bool = False,
-        temporal_bias: Optional[torch.Tensor] = None,
     ) -> tuple:
         """Computes multi-head attention with optional RoPE.
 
@@ -251,8 +247,6 @@ class RoPEMultiheadAttention(nn.Module):
                 RoPE for cross-attention with gathered positions.
             q_rope_sin: Same shape as q_rope_cos.
             need_weights: Compatibility parameter, not used.
-            temporal_bias: (B, num_heads, 1, Lk) or (B, num_heads, Lq, Lk),
-                additive bias from TemporalBias.
 
         Returns:
             Tuple of (output, None).
@@ -282,42 +276,22 @@ class RoPEMultiheadAttention(nn.Module):
                 Q = apply_rope_to_tensor(Q, q_cos, q_sin)
 
         # 4. Convert key_padding_mask to SDPA format
-        # When temporal_bias is present, use float mask to allow additive bias.
-        use_float_mask = temporal_bias is not None
         sdpa_attn_mask = None
-
         if key_padding_mask is not None:
-            if use_float_mask:
-                # Float mask: 0 = attend, -inf = mask out
-                float_mask = torch.zeros(B, 1, 1, Lk, device=query.device, dtype=query.dtype)
-                float_mask.masked_fill_(key_padding_mask.unsqueeze(1).unsqueeze(2), float('-inf'))
-                sdpa_attn_mask = float_mask.expand(B, self.num_heads, Lq, Lk)
-            else:
-                sdpa_attn_mask = ~key_padding_mask.unsqueeze(1).unsqueeze(2)
-                sdpa_attn_mask = sdpa_attn_mask.expand(B, self.num_heads, Lq, Lk)
+            # key_padding_mask: (B, Lk), True = padding
+            # SDPA expects (B, 1, 1, Lk) bool mask, True = attend
+            sdpa_attn_mask = ~key_padding_mask.unsqueeze(1).unsqueeze(2)  # (B, 1, 1, Lk)
+            sdpa_attn_mask = sdpa_attn_mask.expand(B, self.num_heads, Lq, Lk)
 
         if attn_mask is not None:
-            bool_attn = (attn_mask == 0)
+            # attn_mask: additive float mask (Lq, Lk), -inf means do not attend
+            # Convert to bool: positions that are not -inf are True
+            bool_attn = (attn_mask == 0)  # (Lq, Lk)
             bool_attn = bool_attn.unsqueeze(0).unsqueeze(0).expand(B, self.num_heads, Lq, Lk)
-            if use_float_mask:
-                float_attn = torch.zeros(B, self.num_heads, Lq, Lk, device=query.device, dtype=query.dtype)
-                float_attn.masked_fill_(~bool_attn, float('-inf'))
-                if sdpa_attn_mask is not None:
-                    sdpa_attn_mask = sdpa_attn_mask + float_attn
-                else:
-                    sdpa_attn_mask = float_attn
-            else:
-                if sdpa_attn_mask is not None:
-                    sdpa_attn_mask = sdpa_attn_mask & bool_attn
-                else:
-                    sdpa_attn_mask = bool_attn
-
-        # Add temporal bias (additive, per-head decay)
-        if temporal_bias is not None:
             if sdpa_attn_mask is not None:
-                sdpa_attn_mask = sdpa_attn_mask + temporal_bias.expand(B, self.num_heads, Lq, Lk)
+                sdpa_attn_mask = sdpa_attn_mask & bool_attn
             else:
-                sdpa_attn_mask = temporal_bias.expand(B, self.num_heads, Lq, Lk)
+                sdpa_attn_mask = bool_attn
 
         # 5. Scaled Dot-Product Attention
         dropout_p = self.dropout if self.training else 0.0
@@ -374,7 +348,6 @@ class CrossAttention(nn.Module):
         key_padding_mask: Optional[torch.Tensor] = None,
         rope_cos: Optional[torch.Tensor] = None,
         rope_sin: Optional[torch.Tensor] = None,
-        temporal_bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Computes cross-attention between query tokens and sequence tokens.
 
@@ -384,7 +357,6 @@ class CrossAttention(nn.Module):
             key_padding_mask: (B, L), True indicates padding positions.
             rope_cos: (1, L, head_dim), KV-side RoPE cosine values.
             rope_sin: (1, L, head_dim), KV-side RoPE sine values.
-            temporal_bias: (B, num_heads, 1, Lk), additive time-decay bias.
 
         Returns:
             Output tensor of shape (B, Nq, D).
@@ -402,7 +374,6 @@ class CrossAttention(nn.Module):
             key_padding_mask=key_padding_mask,
             rope_cos=rope_cos,
             rope_sin=rope_sin,
-            temporal_bias=temporal_bias,
         )
 
         out = residual + out
@@ -624,7 +595,7 @@ class SwiGLUEncoder(nn.Module):
         x: torch.Tensor,
         key_padding_mask: Optional[torch.Tensor] = None,
         **kwargs
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Applies the SwiGLU encoder with residual connection.
 
         Args:
@@ -634,15 +605,14 @@ class SwiGLUEncoder(nn.Module):
             **kwargs: Absorbs rope/time-delta and other unused parameters.
 
         Returns:
-            Tuple of (output tensor of shape (B, L, D), key_padding_mask,
-            time_delta).
+            Tuple of (output tensor of shape (B, L, D), key_padding_mask).
         """
         residual = x
         x = self.norm(x)
         x = self.swiglu(x)
         x = self.dropout(x)
         x = residual + x
-        return x, key_padding_mask, kwargs.get('time_delta')
+        return x, key_padding_mask
 
 
 class TransformerEncoder(nn.Module):
@@ -684,9 +654,7 @@ class TransformerEncoder(nn.Module):
         key_padding_mask: Optional[torch.Tensor] = None,
         rope_cos: Optional[torch.Tensor] = None,
         rope_sin: Optional[torch.Tensor] = None,
-        time_delta: Optional[torch.Tensor] = None,
-        temporal_bias_module: Optional[nn.Module] = None,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Applies one Transformer encoder layer.
 
         Args:
@@ -694,21 +662,13 @@ class TransformerEncoder(nn.Module):
             key_padding_mask: (B, L), True indicates padding positions.
             rope_cos: (1, L, head_dim), RoPE cosine values.
             rope_sin: (1, L, head_dim), RoPE sine values.
-            time_delta: (B, L), log1p(dt_hours) recency per sequence token.
-            temporal_bias_module: Module that maps pairwise time distances to
-                an additive attention bias.
 
         Returns:
-            Tuple of (output tensor of shape (B, L, D), key_padding_mask,
-            time_delta).
+            Tuple of (output tensor of shape (B, L, D), key_padding_mask).
         """
         # Self-Attention (Pre-LN) with RoPE
         residual = x
         x = self.norm1(x)
-        temporal_bias = None
-        if temporal_bias_module is not None and time_delta is not None:
-            pairwise_delta = pairwise_log_time_delta(time_delta, time_delta)
-            temporal_bias = temporal_bias_module(pairwise_delta)
         x, _ = self.self_attn(
             query=x,
             key=x,
@@ -716,7 +676,6 @@ class TransformerEncoder(nn.Module):
             key_padding_mask=key_padding_mask,
             rope_cos=rope_cos,
             rope_sin=rope_sin,
-            temporal_bias=temporal_bias,
         )
         x = residual + x
 
@@ -726,7 +685,7 @@ class TransformerEncoder(nn.Module):
         x = self.ffn(x)
         x = residual + x
 
-        return x, key_padding_mask, time_delta
+        return x, key_padding_mask
 
 class LongerEncoder(nn.Module):
     """Top-K compressed sequence encoder.
@@ -785,8 +744,7 @@ class LongerEncoder(nn.Module):
         self,
         x: torch.Tensor,
         key_padding_mask: torch.Tensor,
-        time_delta: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Selects the latest top_k valid tokens from each sample.
 
         Args:
@@ -798,8 +756,6 @@ class LongerEncoder(nn.Module):
             new_padding_mask: (B, top_k), True indicates padding.
             position_indices: (B, top_k), original position index for each
                 selected token, used for Q-side RoPE.
-            top_k_time_delta: (B, top_k), gathered recency values when
-                time_delta is provided.
         """
         B, L, D = x.shape
         device = x.device
@@ -835,12 +791,7 @@ class LongerEncoder(nn.Module):
         # position_indices for Q-side RoPE
         position_indices = indices  # (B, top_k)
 
-        top_k_time_delta = None
-        if time_delta is not None:
-            top_k_time_delta = torch.gather(time_delta, dim=1, index=indices)
-            top_k_time_delta = top_k_time_delta * (~new_padding_mask).to(time_delta.dtype)
-
-        return top_k_tokens, new_padding_mask, position_indices, top_k_time_delta
+        return top_k_tokens, new_padding_mask, position_indices
 
     def forward(
         self,
@@ -848,9 +799,7 @@ class LongerEncoder(nn.Module):
         key_padding_mask: Optional[torch.Tensor] = None,
         rope_cos: Optional[torch.Tensor] = None,
         rope_sin: Optional[torch.Tensor] = None,
-        time_delta: Optional[torch.Tensor] = None,
-        temporal_bias_module: Optional[nn.Module] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Applies the LongerEncoder with adaptive cross/self attention.
 
         Args:
@@ -859,23 +808,17 @@ class LongerEncoder(nn.Module):
             rope_cos: (1, L, head_dim), RoPE cosine values (length must cover
                 original sequence length L).
             rope_sin: (1, L, head_dim), RoPE sine values.
-            time_delta: (B, L), log1p(dt_hours) recency per sequence token.
-            temporal_bias_module: Module that maps pairwise time distances to
-                an additive attention bias.
 
         Returns:
             output: (B, top_k, D), compressed sequence.
             new_key_padding_mask: (B, top_k), updated padding mask.
-            new_time_delta: (B, top_k) when the sequence is compressed,
-                otherwise the input time_delta.
         """
         B, L, D = x.shape
 
         if L > self.top_k:
             # === Cross Attention mode (first MultiSeqHyFormerBlock) ===
             # 1. Extract latest top_k tokens as query
-            q, new_mask, q_pos_indices, new_time_delta = self._gather_top_k(
-                x, key_padding_mask, time_delta)
+            q, new_mask, q_pos_indices = self._gather_top_k(x, key_padding_mask)
 
             # 2. Pre-LN
             q_normed = self.norm_q(q)
@@ -894,11 +837,6 @@ class LongerEncoder(nn.Module):
                 q_rope_cos = torch.gather(cos_expanded, 1, idx)  # (B, top_k, head_dim)
                 q_rope_sin = torch.gather(sin_expanded, 1, idx)
 
-            temporal_bias = None
-            if temporal_bias_module is not None and time_delta is not None and new_time_delta is not None:
-                pairwise_delta = pairwise_log_time_delta(new_time_delta, time_delta)
-                temporal_bias = temporal_bias_module(pairwise_delta)
-
             # 4. Cross Attention (no causal mask since Q and K have different lengths)
             attn_out, _ = self.attn(
                 query=q_normed,
@@ -909,13 +847,11 @@ class LongerEncoder(nn.Module):
                 rope_sin=rope_sin,
                 q_rope_cos=q_rope_cos,
                 q_rope_sin=q_rope_sin,
-                temporal_bias=temporal_bias,
             )
             out = q + attn_out  # Residual based on q
         else:
             # === Self Attention mode (subsequent MultiSeqHyFormerBlocks) ===
             new_mask = key_padding_mask
-            new_time_delta = time_delta
 
             # Pre-LN (Q and KV share norm_q)
             x_normed = self.norm_q(x)
@@ -927,11 +863,6 @@ class LongerEncoder(nn.Module):
                     L, device=x.device
                 )
 
-            temporal_bias = None
-            if temporal_bias_module is not None and time_delta is not None:
-                pairwise_delta = pairwise_log_time_delta(time_delta, time_delta)
-                temporal_bias = temporal_bias_module(pairwise_delta)
-
             attn_out, _ = self.attn(
                 query=x_normed,
                 key=x_normed,
@@ -940,7 +871,6 @@ class LongerEncoder(nn.Module):
                 attn_mask=attn_mask,
                 rope_cos=rope_cos,
                 rope_sin=rope_sin,
-                temporal_bias=temporal_bias,
             )
             out = x + attn_out
 
@@ -950,7 +880,7 @@ class LongerEncoder(nn.Module):
         out = self.ffn(out)
         out = residual + out
 
-        return out, new_mask, new_time_delta
+        return out, new_mask
 
 
 def create_sequence_encoder(
@@ -1065,10 +995,7 @@ class MultiSeqHyFormerBlock(nn.Module):
         seq_padding_masks: list,
         rope_cos_list: Optional[List[torch.Tensor]] = None,
         rope_sin_list: Optional[List[torch.Tensor]] = None,
-        seq_time_deltas: Optional[List[torch.Tensor]] = None,
-        query_temporal_bias: Optional[nn.Module] = None,
-        seq_temporal_bias: Optional[nn.Module] = None,
-    ) -> Tuple[list, torch.Tensor, list, list, Optional[List[torch.Tensor]]]:
+    ) -> Tuple[list, torch.Tensor, list, list]:
         """Processes one multi-sequence HyFormer block step.
 
         Args:
@@ -1078,17 +1005,13 @@ class MultiSeqHyFormerBlock(nn.Module):
             seq_padding_masks: List of (B, L_i) masks, length S.
             rope_cos_list: List of (1, L_i, head_dim) tensors, length S.
             rope_sin_list: List of (1, L_i, head_dim) tensors, length S.
-            seq_time_deltas: List of (B, L_i) log1p(dt_hours) tensors.
-            query_temporal_bias: Module for query-to-sequence temporal decay.
-            seq_temporal_bias: Module for sequence-evolution token-token decay.
 
         Returns:
             A tuple (next_q_list, next_ns, next_seq_list, next_masks), where
             next_q_list is a list of (B, Nq, D) updated query tensors,
             next_ns is (B, Nns, D) updated non-sequence tokens,
             next_seq_list is a list of (B, L_i', D) encoded sequence tensors,
-            next_masks is a list of (B, L_i') updated padding masks, and
-            next_time_deltas mirrors updated sequence lengths when provided.
+            and next_masks is a list of (B, L_i') updated padding masks.
         """
         S = self.num_sequences
         Nq = self.num_queries
@@ -1096,38 +1019,25 @@ class MultiSeqHyFormerBlock(nn.Module):
         # 1. Independent Sequence Evolution per sequence
         next_seqs = []
         next_masks = []
-        next_time_deltas = [] if seq_time_deltas is not None else None
         for i in range(S):
             rc = rope_cos_list[i] if rope_cos_list is not None else None
             rs = rope_sin_list[i] if rope_sin_list is not None else None
-            td = seq_time_deltas[i] if seq_time_deltas is not None else None
             result = self.seq_encoders[i](
                 seq_tokens_list[i], seq_padding_masks[i],
                 rope_cos=rc, rope_sin=rs,
-                time_delta=td,
-                temporal_bias_module=seq_temporal_bias,
             )
-            if len(result) == 3:
-                next_seq_i, mask_i, next_td_i = result
-            else:
-                next_seq_i, mask_i = result
-                next_td_i = td
+            next_seq_i, mask_i = result
             next_seqs.append(next_seq_i)
             next_masks.append(mask_i)
-            if next_time_deltas is not None:
-                next_time_deltas.append(next_td_i)
 
         # 2. Independent Query Decoding per sequence
         decoded_qs = []
         for i in range(S):
             rc = rope_cos_list[i] if rope_cos_list is not None else None
             rs = rope_sin_list[i] if rope_sin_list is not None else None
-            tb = None
-            if query_temporal_bias is not None and next_time_deltas is not None:
-                tb = query_temporal_bias(next_time_deltas[i])
             decoded_q_i = self.cross_attns[i](
                 q_tokens_list[i], next_seqs[i], next_masks[i],
-                rope_cos=rc, rope_sin=rs, temporal_bias=tb,
+                rope_cos=rc, rope_sin=rs,
             )
             decoded_qs.append(decoded_q_i)
 
@@ -1149,7 +1059,7 @@ class MultiSeqHyFormerBlock(nn.Module):
             offset += Nq
         next_ns = boosted[:, offset:, :]
 
-        return next_q_list, next_ns, next_seqs, next_masks, next_time_deltas
+        return next_q_list, next_ns, next_seqs, next_masks
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1183,51 +1093,6 @@ class NSSelfAttention(nn.Module):
         x = self.norm(ns_tokens)
         x, _ = self.attn(x, x, x, need_weights=False)
         return residual + x
-
-
-class TemporalBias(nn.Module):
-    """Per-head learnable time-decay bias for attention scores.
-
-    Given log1p-compressed time deltas, produces an additive bias. A 2D input
-    (B, Lk) is treated as query-to-history recency and returns
-    (B, num_heads, 1, Lk). A 3D input (B, Lq, Lk) is treated as pairwise
-    token-token distance and returns (B, num_heads, Lq, Lk).
-    Each head learns its own decay rate, enabling multi-scale temporal focus.
-    """
-
-    def __init__(self, num_heads: int) -> None:
-        super().__init__()
-        self.alpha = nn.Parameter(torch.full((num_heads,), 0.1))
-
-    def forward(self, time_delta: torch.Tensor) -> torch.Tensor:
-        """Args:
-            time_delta: (B, Lk) or (B, Lq, Lk) log1p(dt_hours).
-        Returns:
-            Additive attention bias with a per-head temporal decay.
-        """
-        if time_delta.dim() == 2:
-            bias = -self.alpha.abs().view(1, -1, 1) * time_delta.unsqueeze(1)
-            return bias.unsqueeze(2)
-        if time_delta.dim() == 3:
-            return -self.alpha.abs().view(1, -1, 1, 1) * time_delta.unsqueeze(1)
-        raise ValueError(
-            f"TemporalBias expects a 2D or 3D tensor, got shape {tuple(time_delta.shape)}"
-        )
-
-
-def pairwise_log_time_delta(
-    q_time_delta: torch.Tensor,
-    k_time_delta: torch.Tensor,
-) -> torch.Tensor:
-    """Builds log1p-compressed token-token time distances from recency values.
-
-    q_time_delta and k_time_delta are log1p(current_ts - event_ts in hours).
-    The pairwise event distance is recoverable because both are measured from
-    the same current timestamp.
-    """
-    q_hours = torch.expm1(q_time_delta.clamp_min(0.0)).clamp_min(0.0)
-    k_hours = torch.expm1(k_time_delta.clamp_min(0.0)).clamp_min(0.0)
-    return torch.log1p((q_hours.unsqueeze(-1) - k_hours.unsqueeze(-2)).abs())
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1650,13 +1515,10 @@ class PCVRHyFormer(nn.Module):
         # NS grouping config (grouped by fid index)
         user_ns_groups: List[List[int]],
         item_ns_groups: List[List[int]],
-        user_int_feature_ids: Optional[List[int]] = None,
-        item_int_feature_ids: Optional[List[int]] = None,
-        user_dense_feature_specs: Optional[List[Tuple[int, int, int]]] = None,
         # Model hyperparameters
-        d_model: int = 96,
+        d_model: int = 64,
         emb_dim: int = 64,
-        num_queries: int = 4,
+        num_queries: int = 1,
         num_hyformer_blocks: int = 2,
         num_heads: int = 4,
         seq_encoder_type: str = 'transformer',
@@ -1666,10 +1528,6 @@ class PCVRHyFormer(nn.Module):
         seq_causal: bool = False,
         action_num: int = 1,
         num_time_buckets: int = 65,
-        seq_time_cycle_dim: int = 6,
-        timestamp_cycle_dim: int = 0,
-        timestamp_id_dim: int = 3,
-        num_time_gap_buckets: int = 0,
         rank_mixer_mode: str = 'full',
         use_rope: bool = False,
         rope_base: float = 10000.0,
@@ -1693,13 +1551,7 @@ class PCVRHyFormer(nn.Module):
         use_ns_self_attn: bool = False,
         # NS output fusion (fuse refined NS tokens into output)
         use_ns_output_fusion: bool = False,
-        # Temporal Attention Bias (per-head time decay in cross-attention)
-        use_temporal_bias: bool = False,
-        # Inter-event time gap embedding
-        use_time_gap: bool = False,
         user_sparse_dense_pair_specs: Optional[List[Tuple[int, int, int, int, int]]] = None,
-        high_missing_feature_dropout: Optional[Dict[str, Dict[int, float]]] = None,
-        group_dropout: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         super().__init__()
 
@@ -1710,10 +1562,6 @@ class PCVRHyFormer(nn.Module):
         self.seq_domains = sorted(seq_vocab_sizes.keys())  # deterministic order
         self.num_sequences = len(self.seq_domains)
         self.num_time_buckets = num_time_buckets
-        self.seq_time_cycle_dim = seq_time_cycle_dim
-        self.timestamp_cycle_dim = timestamp_cycle_dim
-        self.timestamp_id_dim = timestamp_id_dim
-        self.num_time_gap_buckets = num_time_gap_buckets
         self.rank_mixer_mode = rank_mixer_mode
         self.use_rope = use_rope
         self.emb_skip_threshold = emb_skip_threshold
@@ -1721,34 +1569,10 @@ class PCVRHyFormer(nn.Module):
         self.ns_tokenizer_type = ns_tokenizer_type
         self.hash_bucket_size = hash_bucket_size
         self.use_target_attention = use_target_attention
-        self.use_temporal_bias = use_temporal_bias
-        self.use_time_gap = use_time_gap
         self.user_dense_proj_dim = user_dense_dim
         if user_dense_dim >= USER_DENSE_PAIR_END:
             self.user_dense_proj_dim = (
                 user_dense_dim - (USER_DENSE_PAIR_END - USER_DENSE_PAIR_START)
-            )
-        self._feature_dropout_spans = self._build_feature_dropout_spans(
-            user_int_feature_specs=user_int_feature_specs,
-            item_int_feature_specs=item_int_feature_specs,
-            user_int_feature_ids=user_int_feature_ids,
-            item_int_feature_ids=item_int_feature_ids,
-            user_dense_feature_specs=user_dense_feature_specs,
-            dropout_cfg=({} if high_missing_feature_dropout is None else high_missing_feature_dropout),
-        )
-        self._group_dropout_spans = self._build_group_dropout_spans(
-            user_int_feature_specs=user_int_feature_specs,
-            item_int_feature_specs=item_int_feature_specs,
-            user_int_feature_ids=user_int_feature_ids,
-            item_int_feature_ids=item_int_feature_ids,
-            user_dense_feature_specs=user_dense_feature_specs,
-            group_cfg=[] if group_dropout is None else group_dropout,
-        )
-        if self._feature_dropout_spans or self._group_dropout_spans:
-            logging.info(
-                "High-missing feature dropout configured: %d individual spans, %d groups",
-                len(self._feature_dropout_spans),
-                len(self._group_dropout_spans),
             )
 
         # ================== NS Tokens Construction ==================
@@ -1931,37 +1755,10 @@ class PCVRHyFormer(nn.Module):
         # ================== Time Interval Bucket Embedding (optional) ==================
         if num_time_buckets > 0:
             self.time_embedding = nn.Embedding(num_time_buckets, d_model, padding_idx=0)
-        if num_time_gap_buckets > 0:
-            self.time_gap_embedding = nn.Embedding(num_time_gap_buckets, d_model, padding_idx=0)
-
-        if seq_time_cycle_dim > 0:
-            self.seq_time_cycle_proj = nn.Sequential(
-                nn.Linear(seq_time_cycle_dim, d_model, bias=False),
-                nn.LayerNorm(d_model),
-            )
-        if timestamp_cycle_dim > 0:
-            self.timestamp_cycle_mlp = nn.Sequential(
-                nn.Linear(timestamp_cycle_dim, d_model),
-                nn.SiLU(),
-                nn.Linear(d_model, d_model),
-                nn.LayerNorm(d_model),
-            )
-        if timestamp_id_dim > 0:
-            self.timestamp_hour_embedding = nn.Embedding(25, d_model, padding_idx=0)
-            self.timestamp_day_embedding = nn.Embedding(32, d_model, padding_idx=0)
-            self.timestamp_month_embedding = nn.Embedding(13, d_model, padding_idx=0)
-            self.timestamp_id_norm = nn.LayerNorm(d_model)
-        if timestamp_cycle_dim > 0 or timestamp_id_dim > 0:
-            self.timestamp_fusion_gate = nn.Linear(d_model, d_model)
-            nn.init.constant_(self.timestamp_fusion_gate.bias, -2.0)
-
-        # ================== Temporal Attention Bias (optional) ==================
-        if use_temporal_bias:
-            self.temporal_bias = TemporalBias(num_heads)
-            self.seq_temporal_bias = TemporalBias(num_heads)
-        else:
-            self.temporal_bias = None
-            self.seq_temporal_bias = None
+        self.seq_time_cycle_proj = nn.Sequential(
+            nn.Linear(6, d_model, bias=False),
+            nn.LayerNorm(d_model),
+        )
 
         # ================== HyFormer Components ==================
         # MultiSeqQueryGenerator
@@ -2073,171 +1870,6 @@ class PCVRHyFormer(nn.Module):
                 if f > 0:
                     logging.info(f"emb_skip_threshold={emb_skip_threshold}: {name} skipped {f}/{t} features")
 
-    @staticmethod
-    def _make_span_maps(
-        user_int_feature_specs: List[Tuple[int, int, int]],
-        item_int_feature_specs: List[Tuple[int, int, int]],
-        user_int_feature_ids: Optional[List[int]],
-        item_int_feature_ids: Optional[List[int]],
-        user_dense_feature_specs: Optional[List[Tuple[int, int, int]]],
-    ) -> Dict[str, Dict[int, Tuple[int, int]]]:
-        """Build fid -> (offset, length) maps for dropout mask application."""
-        span_maps: Dict[str, Dict[int, Tuple[int, int]]] = {
-            'user_int': {},
-            'item_int': {},
-            'user_dense': {},
-        }
-        if user_int_feature_ids is not None:
-            for fid, (_, offset, length) in zip(user_int_feature_ids, user_int_feature_specs):
-                span_maps['user_int'][int(fid)] = (int(offset), int(length))
-        if item_int_feature_ids is not None:
-            for fid, (_, offset, length) in zip(item_int_feature_ids, item_int_feature_specs):
-                span_maps['item_int'][int(fid)] = (int(offset), int(length))
-        if user_dense_feature_specs is not None:
-            for fid, offset, length in user_dense_feature_specs:
-                span_maps['user_dense'][int(fid)] = (int(offset), int(length))
-        return span_maps
-
-    @classmethod
-    def _build_feature_dropout_spans(
-        cls,
-        user_int_feature_specs: List[Tuple[int, int, int]],
-        item_int_feature_specs: List[Tuple[int, int, int]],
-        user_int_feature_ids: Optional[List[int]],
-        item_int_feature_ids: Optional[List[int]],
-        user_dense_feature_specs: Optional[List[Tuple[int, int, int]]],
-        dropout_cfg: Dict[str, Dict[int, float]],
-    ) -> List[Tuple[str, int, int, float]]:
-        span_maps = cls._make_span_maps(
-            user_int_feature_specs,
-            item_int_feature_specs,
-            user_int_feature_ids,
-            item_int_feature_ids,
-            user_dense_feature_specs,
-        )
-        spans: List[Tuple[str, int, int, float]] = []
-        for kind, by_fid in dropout_cfg.items():
-            for fid, p in by_fid.items():
-                if p <= 0:
-                    continue
-                span = span_maps.get(kind, {}).get(int(fid))
-                if span is None:
-                    logging.warning(
-                        "Configured high-missing dropout feature %s:%s is absent from schema",
-                        kind, fid,
-                    )
-                    continue
-                offset, length = span
-                spans.append((kind, offset, length, float(p)))
-        return spans
-
-    @classmethod
-    def _build_group_dropout_spans(
-        cls,
-        user_int_feature_specs: List[Tuple[int, int, int]],
-        item_int_feature_specs: List[Tuple[int, int, int]],
-        user_int_feature_ids: Optional[List[int]],
-        item_int_feature_ids: Optional[List[int]],
-        user_dense_feature_specs: Optional[List[Tuple[int, int, int]]],
-        group_cfg: List[Dict[str, Any]],
-    ) -> List[Tuple[str, List[Tuple[str, int, int]], float]]:
-        span_maps = cls._make_span_maps(
-            user_int_feature_specs,
-            item_int_feature_specs,
-            user_int_feature_ids,
-            item_int_feature_ids,
-            user_dense_feature_specs,
-        )
-        groups: List[Tuple[str, List[Tuple[str, int, int]], float]] = []
-        for i, cfg in enumerate(group_cfg):
-            p = float(cfg.get('p', 0.0))
-            if p <= 0:
-                continue
-            name = str(cfg.get('name', f'group_{i}'))
-            spans: List[Tuple[str, int, int]] = []
-            for kind, fid in cfg.get('features', []):
-                span = span_maps.get(kind, {}).get(int(fid))
-                if span is None:
-                    logging.warning(
-                        "Configured group dropout feature %s:%s in %s is absent from schema",
-                        kind, fid, name,
-                    )
-                    continue
-                offset, length = span
-                spans.append((kind, offset, length))
-            if spans:
-                groups.append((name, spans, p))
-        return groups
-
-    @staticmethod
-    def _span_present(x: torch.Tensor, offset: int, length: int) -> torch.Tensor:
-        if length == 1:
-            return x[:, offset].ne(0)
-        return x[:, offset:offset + length].ne(0).any(dim=1)
-
-    def _apply_high_missing_dropout(self, inputs: ModelInput) -> ModelInput:
-        """Randomly maps configured high-missing feature values to the 0 bucket.
-
-        This is a training-only regularizer. Existing missing/padding values are
-        left unchanged, and dense features use the same zero-vector convention.
-        """
-        if not self.training or (not self._feature_dropout_spans and not self._group_dropout_spans):
-            return inputs
-
-        tensors = {
-            'user_int': inputs.user_int_feats,
-            'item_int': inputs.item_int_feats,
-            'user_dense': inputs.user_dense_feats,
-        }
-        cloned = set()
-
-        def ensure_clone(kind: str) -> torch.Tensor:
-            if kind not in cloned:
-                tensors[kind] = tensors[kind].clone()
-                cloned.add(kind)
-            return tensors[kind]
-
-        for kind, offset, length, p in self._feature_dropout_spans:
-            x = tensors[kind]
-            present = self._span_present(x, offset, length)
-            if not present.any():
-                continue
-            drop_mask = torch.rand(x.shape[0], device=x.device).lt(p) & present
-            if drop_mask.any():
-                x = ensure_clone(kind)
-                x[drop_mask, offset:offset + length] = 0
-
-        for _, spans, p in self._group_dropout_spans:
-            present_any = None
-            for kind, offset, length in spans:
-                present = self._span_present(tensors[kind], offset, length)
-                present_any = present if present_any is None else (present_any | present)
-            if present_any is None or not present_any.any():
-                continue
-            first_kind = spans[0][0]
-            drop_mask = torch.rand(tensors[first_kind].shape[0], device=tensors[first_kind].device).lt(p) & present_any
-            if not drop_mask.any():
-                continue
-            for kind, offset, length in spans:
-                x = ensure_clone(kind)
-                x[drop_mask, offset:offset + length] = 0
-
-        if not cloned:
-            return inputs
-        return ModelInput(
-            user_int_feats=tensors['user_int'],
-            item_int_feats=tensors['item_int'],
-            user_dense_feats=tensors['user_dense'],
-            item_dense_feats=inputs.item_dense_feats,
-            timestamp_ids=inputs.timestamp_ids,
-            timestamp_cycles=inputs.timestamp_cycles,
-            seq_data=inputs.seq_data,
-            seq_lens=inputs.seq_lens,
-            seq_time_buckets=inputs.seq_time_buckets,
-            seq_time_cycles=inputs.seq_time_cycles,
-            seq_time_gap_buckets=inputs.seq_time_gap_buckets,
-        )
-
     def _init_params(self) -> None:
         """Applies Xavier initialization to all embedding weights."""
         for domain in self.seq_domains:
@@ -2270,17 +1902,6 @@ class PCVRHyFormer(nn.Module):
         if self.num_time_buckets > 0:
             nn.init.xavier_normal_(self.time_embedding.weight.data)
             self.time_embedding.weight.data[0, :] = 0
-        if self.num_time_gap_buckets > 0:
-            nn.init.xavier_normal_(self.time_gap_embedding.weight.data)
-            self.time_gap_embedding.weight.data[0, :] = 0
-        if self.timestamp_id_dim > 0:
-            for emb in (
-                self.timestamp_hour_embedding,
-                self.timestamp_day_embedding,
-                self.timestamp_month_embedding,
-            ):
-                nn.init.xavier_normal_(emb.weight.data)
-                emb.weight.data[0, :] = 0
 
     def reinit_high_cardinality_params(
         self, cardinality_threshold: int = 10000
@@ -2367,10 +1988,6 @@ class PCVRHyFormer(nn.Module):
         # time_embedding is always preserved
         if self.num_time_buckets > 0:
             skip_count += 1
-        if self.num_time_gap_buckets > 0:
-            skip_count += 1
-        if self.timestamp_id_dim > 0:
-            skip_count += 3
 
         logging.info(f"Re-initialized {reinit_count} high-cardinality Embeddings "
                      f"(vocab>{cardinality_threshold}), kept {skip_count}")
@@ -2426,7 +2043,6 @@ class PCVRHyFormer(nn.Module):
         emb_index: List[int],
         time_bucket_ids: torch.Tensor,
         time_cycle_feats: torch.Tensor,
-        time_gap_bucket_ids: torch.Tensor,
         hash_embs: Optional[nn.ModuleDict] = None,
     ) -> torch.Tensor:
         """Embeds a sequence domain by concatenating sideinfo embeddings and projecting to d_model."""
@@ -2455,37 +2071,9 @@ class PCVRHyFormer(nn.Module):
         # Add time bucket embedding (all-zero ids produce zero vectors via padding_idx=0)
         if self.num_time_buckets > 0:
             token_emb = token_emb + self.time_embedding(time_bucket_ids)
-        if self.num_time_gap_buckets > 0:
-            token_emb = token_emb + self.time_gap_embedding(time_gap_bucket_ids)
-        if self.seq_time_cycle_dim > 0:
-            token_emb = token_emb + F.silu(self.seq_time_cycle_proj(time_cycle_feats.float()))
+        token_emb = token_emb + F.silu(self.seq_time_cycle_proj(time_cycle_feats.float()))
 
         return token_emb
-
-    def _add_timestamp_cycle_to_ns(
-        self,
-        ns_tokens: torch.Tensor,
-        timestamp_ids: torch.Tensor,
-        timestamp_cycle_feats: torch.Tensor,
-    ) -> torch.Tensor:
-        """Adds sample-level timestamp features to every NS token."""
-        if self.timestamp_cycle_dim <= 0 and self.timestamp_id_dim <= 0:
-            return ns_tokens
-
-        time_parts = []
-        if self.timestamp_id_dim > 0:
-            ids = timestamp_ids.long()
-            id_emb = (
-                self.timestamp_hour_embedding(ids[:, 0])
-                + self.timestamp_day_embedding(ids[:, 1])
-                + self.timestamp_month_embedding(ids[:, 2])
-            )
-            time_parts.append(self.timestamp_id_norm(id_emb))
-        if self.timestamp_cycle_dim > 0:
-            time_parts.append(self.timestamp_cycle_mlp(timestamp_cycle_feats.float()))
-        time_emb = torch.stack(time_parts, dim=0).sum(dim=0)
-        gate = torch.sigmoid(self.timestamp_fusion_gate(time_emb)).unsqueeze(1)
-        return ns_tokens + gate * time_emb.unsqueeze(1)
 
     def _make_padding_mask(
         self, seq_len: torch.Tensor, max_len: int
@@ -2559,7 +2147,6 @@ class PCVRHyFormer(nn.Module):
         seq_tokens_list: list,
         seq_masks_list: list,
         apply_dropout: bool = True,
-        time_delta_list: Optional[List[torch.Tensor]] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Runs the multi-sequence block stack with dropout and output projection.
 
@@ -2576,7 +2163,6 @@ class PCVRHyFormer(nn.Module):
         curr_ns = ns_tokens
         curr_seqs = seq_tokens_list
         curr_masks = seq_masks_list
-        curr_time_deltas = time_delta_list
 
         for block in self.blocks:
             # Precompute RoPE cos/sin for each sequence
@@ -2592,16 +2178,13 @@ class PCVRHyFormer(nn.Module):
                     rope_cos_list.append(cos)
                     rope_sin_list.append(sin)
 
-            curr_qs, curr_ns, curr_seqs, curr_masks, curr_time_deltas = block(
+            curr_qs, curr_ns, curr_seqs, curr_masks = block(
                 q_tokens_list=curr_qs,
                 ns_tokens=curr_ns,
                 seq_tokens_list=curr_seqs,
                 seq_padding_masks=curr_masks,
                 rope_cos_list=rope_cos_list,
                 rope_sin_list=rope_sin_list,
-                seq_time_deltas=curr_time_deltas,
-                query_temporal_bias=self.temporal_bias,
-                seq_temporal_bias=self.seq_temporal_bias,
             )
 
         # Output: concatenate all sequences' Q tokens then project via MLP
@@ -2615,8 +2198,6 @@ class PCVRHyFormer(nn.Module):
 
     def forward(self, inputs: ModelInput) -> torch.Tensor:
         """Runs the forward pass of the PCVRHyFormer model."""
-        inputs = self._apply_high_missing_dropout(inputs)
-
         # 1. NS tokens: grouped projection
         user_ns = self.user_ns_tokenizer(inputs.user_int_feats)   # (B, num_user_groups, D)
         item_ns = self.item_ns_tokenizer(inputs.item_int_feats)   # (B, num_item_groups, D)
@@ -2647,9 +2228,6 @@ class PCVRHyFormer(nn.Module):
         if self.use_se_net:
             ns_tokens = self.se_gate(ns_tokens)
 
-        ns_tokens = self._add_timestamp_cycle_to_ns(
-            ns_tokens, inputs.timestamp_ids, inputs.timestamp_cycles)
-
         # 2. Embed each sequence domain (dynamic)
         seq_tokens_list = []
         seq_masks_list = []
@@ -2660,24 +2238,19 @@ class PCVRHyFormer(nn.Module):
                 self._seq_is_id[domain], self._seq_emb_index[domain],
                 inputs.seq_time_buckets[domain],
                 inputs.seq_time_cycles[domain],
-                inputs.seq_time_gap_buckets[domain],
                 hash_embs=self._seq_hash_embs[domain] if domain in self._seq_hash_embs else None)
             seq_tokens_list.append(tokens)
             mask = self._make_padding_mask(inputs.seq_lens[domain], inputs.seq_data[domain].shape[2])
             seq_masks_list.append(mask)
 
-        # 3. Collect time deltas for temporal attention bias
-        time_delta_list = None
-
-        # 5. Generate independent Q tokens per sequence via MultiSeqQueryGenerator
+        # 3. Generate independent Q tokens per sequence via MultiSeqQueryGenerator
         q_tokens_list = self.query_generator(
             target_emb, ns_tokens, seq_tokens_list, seq_masks_list)
 
-        # 6. Dropout + MultiSeqHyFormerBlock stack + output projection
+        # 4. Dropout + MultiSeqHyFormerBlock stack + output projection
         output, ns_out = self._run_multi_seq_blocks(
             q_tokens_list, ns_tokens, seq_tokens_list, seq_masks_list,
             apply_dropout=self.training,
-            time_delta_list=time_delta_list,
         )
 
         # 6.5. NS output fusion (optional)
@@ -2726,9 +2299,6 @@ class PCVRHyFormer(nn.Module):
         if self.use_se_net:
             ns_tokens = self.se_gate(ns_tokens)
 
-        ns_tokens = self._add_timestamp_cycle_to_ns(
-            ns_tokens, inputs.timestamp_ids, inputs.timestamp_cycles)
-
         seq_tokens_list = []
         seq_masks_list = []
         for domain in self.seq_domains:
@@ -2738,13 +2308,10 @@ class PCVRHyFormer(nn.Module):
                 self._seq_is_id[domain], self._seq_emb_index[domain],
                 inputs.seq_time_buckets[domain],
                 inputs.seq_time_cycles[domain],
-                inputs.seq_time_gap_buckets[domain],
                 hash_embs=self._seq_hash_embs[domain] if domain in self._seq_hash_embs else None)
             seq_tokens_list.append(tokens)
             mask = self._make_padding_mask(inputs.seq_lens[domain], inputs.seq_data[domain].shape[2])
             seq_masks_list.append(mask)
-
-        time_delta_list = None
 
         q_tokens_list = self.query_generator(
             target_emb, ns_tokens, seq_tokens_list, seq_masks_list)
@@ -2752,7 +2319,6 @@ class PCVRHyFormer(nn.Module):
         output, ns_out = self._run_multi_seq_blocks(
             q_tokens_list, ns_tokens, seq_tokens_list, seq_masks_list,
             apply_dropout=False,
-            time_delta_list=time_delta_list,
         )
 
         if self.use_ns_output_fusion and ns_out is not None:

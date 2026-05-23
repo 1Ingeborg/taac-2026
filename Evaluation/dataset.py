@@ -131,19 +131,13 @@ BUCKET_BOUNDARIES = np.array([
 # ``--use_time_buckets`` and derive the concrete bucket count from here.
 NUM_TIME_BUCKETS = len(BUCKET_BOUNDARIES) + 1
 
-SEQ_TIME_CYCLE_DIM = 7
-TIMESTAMP_ID_DIM = 3
-SECONDS_PER_HOUR = 60 * 60
-SECONDS_PER_DAY = 24 * SECONDS_PER_HOUR
-CHINA_TZ_OFFSET_SECONDS = 8 * SECONDS_PER_HOUR
+
 
 
 class PCVRParquetDataset(IterableDataset):
     """PCVR dataset that reads raw multi-column Parquet directly.
 
-    - int features: scalar or list (multi-hot); 0 is reserved for padding,
-      valid positive ids are kept unchanged, and out-of-vocab positive ids
-      are mapped to the feature's last embedding slot.
+    - int features: scalar or list (multi-hot); values <= 0 are mapped to 0 (padding).
     - dense features: ``list<float>``, variable-length padded up to ``max_dim``.
     - sequence features: ``list<int64>``, grouped by domain; includes side-info
       columns and an optional timestamp column (used for time-bucketing).
@@ -162,7 +156,6 @@ class PCVRParquetDataset(IterableDataset):
         row_group_list: Optional[List[Tuple[str, int, int]]] = None,
         clip_vocab: bool = True,
         is_training: bool = True,
-        sort_by_timestamp: bool = False,
     ) -> None:
         """
         Args:
@@ -176,15 +169,12 @@ class PCVRParquetDataset(IterableDataset):
             shuffle: whether to shuffle within a ``buffer_batches``-sized window.
             buffer_batches: shuffle buffer size in units of batches.
             row_group_range: ``(start, end)`` slice of Row Groups; ``None`` to
-                use all Row Groups.
-            row_group_list: explicit Row Group list ``[(file, rg_idx, n_rows), ...]``.
-                When set, it takes precedence over ``row_group_range``.
-            clip_vocab: if True, map out-of-bound ids to the feature's final
-                anomaly bucket; if False, raise.
+                use all Row Groups.  Mutually exclusive with ``row_group_list``.
+            row_group_list: explicit list of ``(file_path, rg_idx, n_rows)``
+                tuples to use.  When provided, ``row_group_range`` is ignored.
+            clip_vocab: if True, clip out-of-bound ids to 0; if False, raise.
             is_training: if True, derive ``label`` from ``label_type == 2``;
                 if False, return an all-zeros label column.
-            sort_by_timestamp: if True, order row groups and rows by the
-                sample-level ``timestamp`` column before yielding batches.
         """
         super().__init__()
 
@@ -203,7 +193,6 @@ class PCVRParquetDataset(IterableDataset):
         self.buffer_batches = buffer_batches
         self.clip_vocab = clip_vocab
         self.is_training = is_training
-        self.sort_by_timestamp = sort_by_timestamp
         # Out-of-bound statistics:
         #   {(group, col_idx): {'count': N, 'max': M, 'min_oob': M, 'vocab': V}}
         self._oob_stats: Dict[Tuple[str, int], Dict[str, int]] = {}
@@ -218,15 +207,9 @@ class PCVRParquetDataset(IterableDataset):
                 for i in range(pf.metadata.num_row_groups):
                     self._rg_list.append((f, i, pf.metadata.row_group(i).num_rows))
 
-        if row_group_list is None and row_group_range is not None:
-            start, end = row_group_range
-            self._rg_list = self._rg_list[start:end]
-
-        if self.sort_by_timestamp:
-            self._rg_list = sorted(
-                self._rg_list,
-                key=lambda rg: self._row_group_min_timestamp(rg[0], rg[1]),
-            )
+            if row_group_range is not None:
+                start, end = row_group_range
+                self._rg_list = self._rg_list[start:end]
 
         self.num_rows = sum(r[2] for r in self._rg_list)
 
@@ -246,15 +229,13 @@ class PCVRParquetDataset(IterableDataset):
         self._buf_seq = {}
         self._buf_seq_tb = {}
         self._buf_seq_tc = {}
-        self._buf_seq_tg = {}
         self._buf_seq_lens = {}
         for domain in self.seq_domains:
             max_len = self._seq_maxlen[domain]
             n_feats = len(self.sideinfo_fids[domain])
             self._buf_seq[domain] = np.zeros((B, n_feats, max_len), dtype=np.int64)
             self._buf_seq_tb[domain] = np.zeros((B, max_len), dtype=np.int64)
-            self._buf_seq_tc[domain] = np.zeros((B, max_len, SEQ_TIME_CYCLE_DIM), dtype=np.float32)
-            self._buf_seq_tg[domain] = np.zeros((B, max_len), dtype=np.int64)
+            self._buf_seq_tc[domain] = np.zeros((B, max_len, 6), dtype=np.float32)
             self._buf_seq_lens[domain] = np.zeros(B, dtype=np.int64)
 
         # ---- Pre-compute (col_idx, offset, vocab_size) plans for int columns ----
@@ -276,12 +257,8 @@ class PCVRParquetDataset(IterableDataset):
         offset = 0
         for fid, dim in self._user_dense_cols:
             ci = self._col_idx.get(f'user_dense_feats_{fid}')
-            self._user_dense_plan.append((ci, dim, offset, fid))
+            self._user_dense_plan.append((ci, dim, offset))
             offset += dim
-
-        # Fids whose dense values are raw statistics (not pre-trained embeddings)
-        # and benefit from log1p compression.
-        self._dense_log_fids: set = {62, 63, 64, 65, 66}
 
         # Sequence column plan: {domain: ([(col_idx, feat_slot, vocab_size), ...], ts_col_idx)}
         self._seq_plan = {}
@@ -367,35 +344,6 @@ class PCVRParquetDataset(IterableDataset):
         return sum((n + self.batch_size - 1) // self.batch_size
                    for _, _, n in self._rg_list)
 
-    @staticmethod
-    def _row_group_min_timestamp(file_path: str, row_group_idx: int) -> int:
-        table = pq.ParquetFile(file_path).read_row_group(
-            row_group_idx,
-            columns=['timestamp'],
-        )
-        timestamps = table.column(0).to_numpy(zero_copy_only=False)
-        if len(timestamps) == 0:
-            return np.iinfo(np.int64).max
-        return int(np.nanmin(timestamps))
-
-    @staticmethod
-    def _row_group_time_bounds(file_path: str, row_group_idx: int) -> Tuple[int, int]:
-        try:
-            table = pq.ParquetFile(file_path).read_row_group(
-                row_group_idx,
-                columns=['timestamp'],
-            )
-        except Exception:
-            return 0, 0
-        if table.num_rows == 0:
-            return 0, 0
-        timestamps = table.column(0).to_numpy(zero_copy_only=False)
-        if timestamps.dtype.kind == 'f':
-            timestamps = timestamps[~np.isnan(timestamps)]
-        if len(timestamps) == 0:
-            return 0, 0
-        return int(np.min(timestamps)), int(np.max(timestamps))
-
     def __iter__(self) -> Iterator[Dict[str, Any]]:
         worker_info = torch.utils.data.get_worker_info()
         rg_list = self._rg_list
@@ -454,7 +402,9 @@ class PCVRParquetDataset(IterableDataset):
         arr: "npt.NDArray[np.int64]",
         vocab_size: int,
     ) -> None:
-        """Record out-of-bound positive ids without printing to the console."""
+        """Record out-of-bound indices and (optionally) clip them to 0,
+        without printing to the console.
+        """
         oob_mask = arr >= vocab_size
         if not oob_mask.any():
             return
@@ -472,39 +422,13 @@ class PCVRParquetDataset(IterableDataset):
             self._oob_stats[key] = {
                 'count': n, 'max': mx, 'min_oob': mn, 'vocab': vocab_size,
             }
-        if not self.clip_vocab:
+        if self.clip_vocab:
+            arr[oob_mask] = 0
+        else:
             raise ValueError(
                 f"{group} col_idx={col_idx}: {n} values out of range "
                 f"[0, {vocab_size}), actual=[{mn}, {mx}]. "
-                f"Use clip_vocab=True to bucket anomalies or fix schema.json")
-
-    def _encode_vocab_ids(
-        self,
-        group: str,
-        col_idx: int,
-        arr: "npt.NDArray[np.int64]",
-        vocab_size: int,
-    ) -> None:
-        """Encode categorical ids in-place.
-
-        Encoding layout:
-          - 0: padding / missing / non-positive ids
-          - 1..vocab_size-1: valid raw ids kept unchanged
-          - vocab_size: shared anomaly bucket for positive ids outside schema vocab
-
-        ``nn.Embedding(vocab_size + 1, ..., padding_idx=0)`` already has slots
-        ``0..vocab_size``, so this preserves the model parameter shape while
-        separating anomalies from padding without remapping normal ids.
-        """
-        if vocab_size <= 0:
-            arr[:] = 0
-            return
-
-        oob_mask = arr >= vocab_size
-        self._record_oob(group, col_idx, arr, vocab_size)
-
-        arr[arr <= 0] = 0
-        arr[oob_mask] = vocab_size
+                f"Use clip_vocab=True to clip or fix schema.json")
 
     def dump_oob_stats(self, path: Optional[str] = None) -> None:
         """Dump out-of-bound statistics to a file if ``path`` is provided,
@@ -593,140 +517,27 @@ class PCVRParquetDataset(IterableDataset):
         out: "npt.NDArray[np.float32]",
         ts_padded: "npt.NDArray[np.int64]",
     ) -> None:
-        """Fill token-level hour/day/month cycles plus weekend flag."""
         out[:] = 0.0
         valid = ts_padded > 0
         if not valid.any():
             return
 
-        local_ts = ts_padded + CHINA_TZ_OFFSET_SECONDS
-        second_of_hour = local_ts % SECONDS_PER_HOUR
-        second_of_day = local_ts % SECONDS_PER_DAY
-        local_days = local_ts // SECONDS_PER_DAY
-        local_dt = local_ts.astype('datetime64[s]')
-        month_start = local_dt.astype('datetime64[M]').astype('datetime64[s]')
-        next_month_start = (
-            local_dt.astype('datetime64[M]') + np.timedelta64(1, 'M')
-        ).astype('datetime64[s]')
-        second_of_month = (
-            local_dt - month_start
-        ).astype('timedelta64[s]').astype(np.float32)
-        seconds_per_month = (
-            next_month_start - month_start
-        ).astype('timedelta64[s]').astype(np.float32)
+        local_ts = ts_padded + 8 * 3600
+        second_of_hour = local_ts % 3600
+        second_of_day = local_ts % 86400
+        second_of_week = local_ts % 604800
 
-        hour_angle = (2.0 * np.pi * second_of_hour.astype(np.float32)) / float(SECONDS_PER_HOUR)
-        day_angle = (2.0 * np.pi * second_of_day.astype(np.float32)) / float(SECONDS_PER_DAY)
-        month_angle = (2.0 * np.pi * second_of_month) / seconds_per_month
+        hour_angle = (2.0 * np.pi * second_of_hour.astype(np.float32)) / 3600.0
+        day_angle = (2.0 * np.pi * second_of_day.astype(np.float32)) / 86400.0
+        week_angle = (2.0 * np.pi * second_of_week.astype(np.float32)) / 604800.0
 
         out[:, :, 0] = np.sin(hour_angle)
         out[:, :, 1] = np.cos(hour_angle)
         out[:, :, 2] = np.sin(day_angle)
         out[:, :, 3] = np.cos(day_angle)
-        out[:, :, 4] = np.sin(month_angle)
-        out[:, :, 5] = np.cos(month_angle)
-        weekday = (local_days + 3) % 7
-        out[:, :, 6] = (weekday >= 5).astype(np.float32)
+        out[:, :, 4] = np.sin(week_angle)
+        out[:, :, 5] = np.cos(week_angle)
         out[~valid] = 0.0
-
-    def _fill_timestamp_time_cycle(
-        self,
-        out: "npt.NDArray[np.float32]",
-        timestamps: "npt.NDArray[np.int64]",
-    ) -> None:
-        """Fill sample-level hour/day/month cycles plus weekend flag."""
-        out[:] = 0.0
-        valid = timestamps > 0
-        if not valid.any():
-            return
-
-        local_ts = timestamps + CHINA_TZ_OFFSET_SECONDS
-        second_of_hour = local_ts % SECONDS_PER_HOUR
-        second_of_day = local_ts % SECONDS_PER_DAY
-        local_days = local_ts // SECONDS_PER_DAY
-        local_dt = local_ts.astype('datetime64[s]')
-        month_start = local_dt.astype('datetime64[M]').astype('datetime64[s]')
-        next_month_start = (
-            local_dt.astype('datetime64[M]') + np.timedelta64(1, 'M')
-        ).astype('datetime64[s]')
-        second_of_month = (
-            local_dt - month_start
-        ).astype('timedelta64[s]').astype(np.float32)
-        seconds_per_month = (
-            next_month_start - month_start
-        ).astype('timedelta64[s]').astype(np.float32)
-
-        hour_angle = (2.0 * np.pi * second_of_hour.astype(np.float32)) / float(SECONDS_PER_HOUR)
-        day_angle = (2.0 * np.pi * second_of_day.astype(np.float32)) / float(SECONDS_PER_DAY)
-        month_angle = (2.0 * np.pi * second_of_month) / seconds_per_month
-
-        out[:, 0] = np.sin(hour_angle)
-        out[:, 1] = np.cos(hour_angle)
-        out[:, 2] = np.sin(day_angle)
-        out[:, 3] = np.cos(day_angle)
-        out[:, 4] = np.sin(month_angle)
-        out[:, 5] = np.cos(month_angle)
-        # 1970-01-01 was Thursday. With Monday=0, Thursday=3.
-        weekday = (local_days + 3) % 7
-        out[:, 6] = (weekday >= 5).astype(np.float32)
-        out[~valid] = 0.0
-
-    def _fill_timestamp_ids(
-        self,
-        out: "npt.NDArray[np.int64]",
-        timestamps: "npt.NDArray[np.int64]",
-    ) -> None:
-        """Fill sample-level hour/day/month categorical ids from row timestamps."""
-        out[:] = 0
-        valid = timestamps > 0
-        if not valid.any():
-            return
-
-        local_ts = timestamps + CHINA_TZ_OFFSET_SECONDS
-        second_of_day = local_ts % SECONDS_PER_DAY
-        local_dt = local_ts.astype('datetime64[s]')
-        local_day = local_dt.astype('datetime64[D]')
-        local_month = local_dt.astype('datetime64[M]')
-        month_start_day = local_month.astype('datetime64[D]')
-
-        hour_id = (second_of_day // SECONDS_PER_HOUR).astype(np.int64) + 1
-        day_id = (
-            local_day - month_start_day
-        ).astype('timedelta64[D]').astype(np.int64) + 1
-        month_id = (local_month.astype(np.int64) % 12) + 1
-
-        out[:, 0] = hour_id
-        out[:, 1] = day_id
-        out[:, 2] = month_id
-        out[~valid] = 0
-
-    def _fill_seq_time_gap_bucket(
-        self,
-        out: "npt.NDArray[np.int64]",
-        ts_padded: "npt.NDArray[np.int64]",
-    ) -> None:
-        """Fill token-level adjacent inter-event time-gap buckets.
-
-        The first valid token has no previous adjacent event in the retained
-        order and stays 0. Subsequent valid tokens use abs(delta seconds)
-        against the previous retained token, then share BUCKET_BOUNDARIES.
-        """
-        out[:] = 0
-        if ts_padded.shape[1] <= 1:
-            return
-
-        prev_ts = ts_padded[:, :-1]
-        curr_ts = ts_padded[:, 1:]
-        valid_pair = (prev_ts > 0) & (curr_ts > 0)
-        if not valid_pair.any():
-            return
-
-        gap = np.abs(curr_ts - prev_ts)
-        raw_buckets = np.clip(
-            np.searchsorted(BUCKET_BOUNDARIES, gap.ravel()),
-            0, len(BUCKET_BOUNDARIES) - 1,
-        ).reshape(gap.shape) + 1
-        out[:, 1:] = np.where(valid_pair, raw_buckets, 0)
 
     def _convert_batch(self, batch: "pa.RecordBatch") -> Dict[str, Any]:
         """Convert an Arrow RecordBatch into a training-ready dict of tensors."""
@@ -734,10 +545,6 @@ class PCVRParquetDataset(IterableDataset):
 
         # ---- meta ----
         timestamps = batch.column(self._col_idx['timestamp']).to_numpy().astype(np.int64)
-        timestamp_cycle = np.zeros((B, SEQ_TIME_CYCLE_DIM), dtype=np.float32)
-        self._fill_timestamp_time_cycle(timestamp_cycle, timestamps)
-        timestamp_ids = np.zeros((B, TIMESTAMP_ID_DIM), dtype=np.int64)
-        self._fill_timestamp_ids(timestamp_ids, timestamps)
         if self.is_training:
             labels = (batch.column(self._col_idx['label_type']).fill_null(0)
                       .to_numpy(zero_copy_only=False).astype(np.int64) == 2).astype(np.int64)
@@ -746,24 +553,29 @@ class PCVRParquetDataset(IterableDataset):
         user_ids = batch.column(self._col_idx['user_id']).to_pylist()
 
         # ---- user_int: write into pre-allocated buffer ----
-        # Note: null -> 0 (via fill_null), -1 -> 0; missing values are treated
-        # the same as padding. Positive ids outside the schema vocab are mapped
-        # to the feature's final embedding slot, while valid positive ids are
-        # kept unchanged.
-        # Features with vs==0 have no vocab information and are forced to 0 on
-        # the dataset side so that the model's 1-slot Embedding (created for
-        # vs=0) is never indexed out of range.
+        # Note: null -> 0 (via fill_null), -1 -> 0 (via arr<=0); missing values
+        # are treated the same as padding. Features with vs==0 have no vocab
+        # information and are forced to 0 on the dataset side so that the
+        # model's 1-slot Embedding (created for vs=0) is never indexed out of
+        # range.
         user_int = self._buf_user_int[:B]
         user_int[:] = 0
         for ci, dim, offset, vs in self._user_int_plan:
             col = batch.column(ci)
             if dim == 1:
                 arr = col.fill_null(0).to_numpy(zero_copy_only=False).astype(np.int64)
-                self._encode_vocab_ids('user_int', ci, arr, vs)
+                arr[arr <= 0] = 0
+                if vs > 0:
+                    self._record_oob('user_int', ci, arr, vs)
+                else:
+                    arr[:] = 0
                 user_int[:, offset] = arr
             else:
                 padded, _ = self._pad_varlen_int_column(col, dim, B)
-                self._encode_vocab_ids('user_int', ci, padded, vs)
+                if vs > 0:
+                    self._record_oob('user_int', ci, padded, vs)
+                else:
+                    padded[:] = 0
                 user_int[:, offset:offset + dim] = padded
 
         # ---- item_int ----
@@ -773,21 +585,26 @@ class PCVRParquetDataset(IterableDataset):
             col = batch.column(ci)
             if dim == 1:
                 arr = col.fill_null(0).to_numpy(zero_copy_only=False).astype(np.int64)
-                self._encode_vocab_ids('item_int', ci, arr, vs)
+                arr[arr <= 0] = 0
+                if vs > 0:
+                    self._record_oob('item_int', ci, arr, vs)
+                else:
+                    arr[:] = 0
                 item_int[:, offset] = arr
             else:
                 padded, _ = self._pad_varlen_int_column(col, dim, B)
-                self._encode_vocab_ids('item_int', ci, padded, vs)
+                if vs > 0:
+                    self._record_oob('item_int', ci, padded, vs)
+                else:
+                    padded[:] = 0
                 item_int[:, offset:offset + dim] = padded
 
         # ---- user_dense ----
         user_dense = self._buf_user_dense[:B]
         user_dense[:] = 0
-        for ci, dim, offset, fid in self._user_dense_plan:
+        for ci, dim, offset in self._user_dense_plan:
             col = batch.column(ci)
             padded = self._pad_varlen_float_column(col, dim, B)
-            if fid in self._dense_log_fids:
-                padded = np.sign(padded) * np.log1p(np.abs(padded))
             user_dense[:, offset:offset + dim] = padded
 
         result = {
@@ -797,8 +614,6 @@ class PCVRParquetDataset(IterableDataset):
             'item_dense_feats': torch.zeros(B, 0, dtype=torch.float32),
             'label': torch.from_numpy(labels),
             'timestamp': torch.from_numpy(timestamps),
-            'timestamp_cycle': torch.from_numpy(timestamp_cycle),
-            'timestamp_ids': torch.from_numpy(timestamp_ids),
             'user_id': user_ids,
             '_seq_domains': self.seq_domains,
         }
@@ -836,12 +651,15 @@ class PCVRParquetDataset(IterableDataset):
             # Values <= 0 -> 0.
             out[out <= 0] = 0
 
-            # Encode each feature by vocab_size. vs==0 means no vocab info;
-            # force the whole slice to 0 so that the model's 1-slot Embedding
-            # is never indexed out of range.
+            # Check out-of-bound values per feature's vocab_size.
+            # vs==0 means no vocab info; force the whole slice to 0 so that
+            # the model's 1-slot Embedding is never indexed out of range.
             for c, (_, _, vs, ci) in enumerate(col_data):
                 slice_c = out[:, c, :]
-                self._encode_vocab_ids(f'seq_{domain}', ci, slice_c, vs)
+                if vs > 0:
+                    self._record_oob(f'seq_{domain}', ci, slice_c, vs)
+                else:
+                    slice_c[:] = 0
 
             result[domain] = torch.from_numpy(out.copy())
             result[f'{domain}_len'] = torch.from_numpy(lengths.copy())
@@ -851,8 +669,6 @@ class PCVRParquetDataset(IterableDataset):
             time_bucket[:] = 0
             time_cycle = self._buf_seq_tc[domain][:B]
             time_cycle[:] = 0.0
-            time_gap_bucket = self._buf_seq_tg[domain][:B]
-            time_gap_bucket[:] = 0
             if ts_ci is not None:
                 ts_col = batch.column(ts_ci)
                 ts_offs = ts_col.offsets.to_numpy()
@@ -869,7 +685,6 @@ class PCVRParquetDataset(IterableDataset):
                     ts_padded[i, :ul] = ts_vals[s:s + ul]
 
                 self._fill_seq_time_cycle(time_cycle, ts_padded)
-                self._fill_seq_time_gap_bucket(time_gap_bucket, ts_padded)
 
                 ts_expanded = timestamps.reshape(-1, 1)
                 time_diff = np.maximum(ts_expanded - ts_padded, 0)
@@ -892,16 +707,33 @@ class PCVRParquetDataset(IterableDataset):
 
             result[f'{domain}_time_bucket'] = torch.from_numpy(time_bucket.copy())
             result[f'{domain}_time_cycle'] = torch.from_numpy(time_cycle.copy())
-            result[f'{domain}_time_gap_bucket'] = torch.from_numpy(time_gap_bucket.copy())
 
         return result
+
+
+def _get_rg_time_bounds(pf: pq.ParquetFile, rg_idx: int) -> Tuple[int, int]:
+    """Return (min_ts, max_ts) for a single Row Group, or (0, 0) if no timestamps."""
+    try:
+        tbl = pf.read_row_group(rg_idx, columns=['timestamp'])
+    except Exception:
+        return (0, 0)
+    if tbl.num_rows == 0:
+        return (0, 0)
+    col = tbl.column('timestamp')
+    if col.null_count == len(col):
+        return (0, 0)
+    arr = col.combine_chunks().to_numpy()
+    arr = arr[~np.isnan(arr)] if arr.dtype.kind == 'f' else arr
+    if arr.size == 0:
+        return (0, 0)
+    return int(arr.min()), int(arr.max())
 
 
 def get_pcvr_data(
     data_dir: str,
     schema_path: str,
     batch_size: int = 256,
-    valid_ratio: float = 0.0,
+    valid_ratio: float = 0.1,
     train_ratio: float = 1.0,
     num_workers: int = 16,
     buffer_batches: int = 20,
@@ -913,10 +745,23 @@ def get_pcvr_data(
 ) -> Tuple[DataLoader, Optional[DataLoader], PCVRParquetDataset]:
     """Create train / valid DataLoaders from raw multi-column Parquet files.
 
-    When ``split_by_time=True``, Row Groups are sorted by maximum timestamp and
-    training data is selected with the same ``train_ratio`` / ``train_tail``
-    semantics as the 0522_v3 recipe. Validation can still be disabled with
-    ``valid_ratio=0``.
+    If ``split_by_time=True``, the split is done **by timestamp**:
+    Row Groups are sorted by their maximum timestamp.
+    The layout is ``[pad | train | gap | valid]`` where:
+      - ``valid`` = last ``valid_ratio`` rows (latest time)
+      - ``gap`` = time gap between train and valid (controlled by
+        ``valid_gap_hours``); any Row Groups falling inside the gap are
+        discarded as part of ``pad``.
+      - ``train`` = rows before the gap; controlled by ``train_ratio`` and
+        ``train_tail``:
+        * ``train_tail=True`` (default): keep the *last* ``train_ratio``
+          fraction (closest to the gap), discard earliest as ``pad``.
+        * ``train_tail=False``: keep the *first* ``train_ratio`` fraction
+          (earliest data), discard the rest as ``pad``.
+      - ``pad`` = discarded rows (earliest + gap)
+    This prevents data leakage from future to past.
+
+    If ``split_by_time=False`` (default), the legacy Row-Group-order split is used.
 
     Returns:
         A tuple ``(train_loader, valid_loader, train_dataset)``. The third
@@ -925,7 +770,8 @@ def get_pcvr_data(
         the model.
     """
     random.seed(seed)
-    split_by_time = kwargs.pop('split_by_time', True)
+
+    split_by_time = kwargs.pop('split_by_time', False)
     train_tail = kwargs.pop('train_tail', True)
     valid_gap_hours = kwargs.pop('valid_gap_hours', 0.0)
 
@@ -939,107 +785,143 @@ def get_pcvr_data(
             rg_info.append((f, i, pf.metadata.row_group(i).num_rows))
     total_rgs = len(rg_info)
 
-    valid_loader: Optional[DataLoader] = None
     if split_by_time:
         rg_time_info = []
         for f, i, n_rows in rg_info:
-            min_ts, max_ts = PCVRParquetDataset._row_group_time_bounds(f, i)
+            pf = pq.ParquetFile(f)
+            min_ts, max_ts = _get_rg_time_bounds(pf, i)
             rg_time_info.append((f, i, n_rows, min_ts, max_ts))
 
         rg_time_info.sort(key=lambda x: (x[4] if x[4] > 0 else -1, x[0], x[1]))
-        total_rows = sum(r[2] for r in rg_time_info)
-        n_valid_rows = int(total_rows * valid_ratio)
 
+        total_rows = sum(r[2] for r in rg_time_info)
+
+        n_valid_rows = int(total_rows * valid_ratio)
+        valid_start_idx = total_rgs
         if n_valid_rows > 0:
             cum_rows = 0
-            valid_start_idx = total_rgs
             for idx in range(total_rgs - 1, -1, -1):
                 cum_rows += rg_time_info[idx][2]
                 if cum_rows >= n_valid_rows:
                     valid_start_idx = idx
                     break
 
-            gap_seconds = int(valid_gap_hours * 3600)
-            if gap_seconds > 0 and valid_start_idx > 0:
-                valid_min_ts = rg_time_info[valid_start_idx][4]
-                gap_end_idx = valid_start_idx
-                for idx in range(valid_start_idx - 1, -1, -1):
-                    rg_max_ts = rg_time_info[idx][4]
-                    if valid_min_ts - rg_max_ts < gap_seconds:
-                        gap_end_idx = idx
-                    else:
-                        break
-                valid_start_idx = gap_end_idx
-        else:
-            valid_start_idx = total_rgs
+        gap_seconds = int(valid_gap_hours * 3600)
+        if n_valid_rows > 0 and gap_seconds > 0 and valid_start_idx > 0:
+            valid_min_ts = rg_time_info[valid_start_idx][4]
+            gap_end_idx = valid_start_idx
+            for idx in range(valid_start_idx - 1, -1, -1):
+                rg_max_ts = rg_time_info[idx][4]
+                if valid_min_ts - rg_max_ts < gap_seconds:
+                    gap_end_idx = idx
+                else:
+                    break
+            valid_start_idx = gap_end_idx
 
         candidate_train_rg_info = rg_time_info[:valid_start_idx]
         candidate_train_rows = sum(r[2] for r in candidate_train_rg_info)
-        if candidate_train_rows <= 0:
-            raise ValueError(
-                f"valid_ratio={valid_ratio} leaves no training rows "
-                f"(total_rows={total_rows})"
-            )
 
         if train_ratio < 1.0:
             n_train_rows_target = max(1, int(candidate_train_rows * train_ratio))
             if train_tail:
-                cum_rows = 0
+                cum = 0
                 train_start_idx = valid_start_idx
                 for idx in range(valid_start_idx - 1, -1, -1):
-                    cum_rows += rg_time_info[idx][2]
-                    if cum_rows >= n_train_rows_target:
+                    cum += rg_time_info[idx][2]
+                    if cum >= n_train_rows_target:
                         train_start_idx = idx
                         break
                 train_rg_info = rg_time_info[train_start_idx:valid_start_idx]
+                pad_rg_info = rg_time_info[:train_start_idx]
             else:
-                cum_rows = 0
+                cum = 0
                 train_end_idx = 0
                 for idx in range(valid_start_idx):
-                    cum_rows += rg_time_info[idx][2]
-                    if cum_rows >= n_train_rows_target:
+                    cum += rg_time_info[idx][2]
+                    if cum >= n_train_rows_target:
                         train_end_idx = idx + 1
                         break
                 train_rg_info = rg_time_info[:train_end_idx]
+                pad_rg_info = rg_time_info[train_end_idx:valid_start_idx]
         else:
             train_rg_info = candidate_train_rg_info
+            pad_rg_info = []
 
         valid_rg_info = rg_time_info[valid_start_idx:] if n_valid_rows > 0 else []
+
         train_rg_list = [(r[0], r[1], r[2]) for r in train_rg_info]
         valid_rg_list = [(r[0], r[1], r[2]) for r in valid_rg_info]
+
         train_rows = sum(r[2] for r in train_rg_list)
         valid_rows = sum(r[2] for r in valid_rg_list)
+        pad_rows = sum(r[2] for r in pad_rg_info)
 
         logging.info(
-            f"Time-based train split: train={len(train_rg_list)} RG ({train_rows} rows), "
+            f"Time-based split: pad={len(pad_rg_info)} RG ({pad_rows} rows), "
+            f"train={len(train_rg_list)} RG ({train_rows} rows), "
             f"valid={len(valid_rg_list)} RG ({valid_rows} rows), "
             f"train_ts_range=[{train_rg_info[0][4] if train_rg_info else 0}, "
             f"{train_rg_info[-1][4] if train_rg_info else 0}], "
-            f"valid_disabled={n_valid_rows == 0}, train_tail={train_tail}"
+            f"valid_ts_min={valid_rg_info[0][4] if valid_rg_info else 0}, "
+            f"train_tail={train_tail}"
         )
 
-        train_row_group_list = train_rg_list
-        valid_row_group_list = valid_rg_list
-    else:
-        n_valid_rgs = int(total_rgs * valid_ratio)
-        n_train_rgs = total_rgs - n_valid_rgs
-        if n_train_rgs <= 0:
-            raise ValueError(
-                f"valid_ratio={valid_ratio} leaves no training Row Groups "
-                f"(total_rgs={total_rgs})"
+        train_dataset = PCVRParquetDataset(
+            parquet_path=data_dir,
+            schema_path=schema_path,
+            batch_size=batch_size,
+            seq_max_lens=seq_max_lens,
+            shuffle=shuffle_train,
+            buffer_batches=buffer_batches,
+            row_group_list=train_rg_list,
+            clip_vocab=clip_vocab,
+        )
+
+        use_cuda = torch.cuda.is_available()
+        _train_kw = {}
+        if num_workers > 0:
+            _train_kw['persistent_workers'] = True
+            _train_kw['prefetch_factor'] = 2
+
+        train_loader = DataLoader(
+            train_dataset, batch_size=None,
+            num_workers=num_workers, pin_memory=use_cuda, **_train_kw,
+        )
+
+        valid_loader: Optional[DataLoader] = None
+        if valid_rg_list:
+            valid_dataset = PCVRParquetDataset(
+                parquet_path=data_dir,
+                schema_path=schema_path,
+                batch_size=batch_size,
+                seq_max_lens=seq_max_lens,
+                shuffle=False,
+                buffer_batches=0,
+                row_group_list=valid_rg_list,
+                clip_vocab=clip_vocab,
+            )
+            valid_loader = DataLoader(
+                valid_dataset, batch_size=None,
+                num_workers=0, pin_memory=use_cuda,
             )
 
-        if train_ratio < 1.0:
-            n_train_rgs = max(1, int(n_train_rgs * train_ratio))
-            logging.info(f"train_ratio={train_ratio}: using {n_train_rgs} train Row Groups")
+        logging.info(f"Parquet train: {train_rows} rows, valid: {valid_rows} rows, "
+                     f"batch_size={batch_size}, buffer_batches={buffer_batches}")
 
-        train_row_group_list = rg_info[:n_train_rgs]
-        valid_row_group_list = rg_info[n_train_rgs:] if n_valid_rgs > 0 else []
-        train_rows = sum(r[2] for r in train_row_group_list)
-        valid_rows = sum(r[2] for r in valid_row_group_list)
+        return train_loader, valid_loader, train_dataset
 
-        logging.info(f"Row Group split: {len(train_row_group_list)} train ({train_rows} rows), "
-                     f"{len(valid_row_group_list)} valid ({valid_rows} rows)")
+    n_valid_rgs = int(total_rgs * valid_ratio)
+    n_train_rgs = total_rgs - n_valid_rgs
+
+    if train_ratio < 1.0:
+        n_train_rgs = max(1, int(n_train_rgs * train_ratio))
+        logging.info(f"train_ratio={train_ratio}: using {n_train_rgs} train Row Groups")
+
+    train_rows = sum(r[2] for r in rg_info[:n_train_rgs])
+    valid_rows = sum(r[2] for r in rg_info[n_train_rgs:])
+
+    logging.info(f"Row Group split: {n_train_rgs} train ({train_rows} rows), "
+                 f"{n_valid_rgs} valid ({valid_rows} rows)")
 
     train_dataset = PCVRParquetDataset(
         parquet_path=data_dir,
@@ -1048,7 +930,7 @@ def get_pcvr_data(
         seq_max_lens=seq_max_lens,
         shuffle=shuffle_train,
         buffer_batches=buffer_batches,
-        row_group_list=train_row_group_list,
+        row_group_range=(0, n_train_rgs),
         clip_vocab=clip_vocab,
     )
 
@@ -1063,7 +945,8 @@ def get_pcvr_data(
         num_workers=num_workers, pin_memory=use_cuda, **_train_kw,
     )
 
-    if valid_row_group_list:
+    valid_loader = None
+    if n_valid_rgs > 0:
         valid_dataset = PCVRParquetDataset(
             parquet_path=data_dir,
             schema_path=schema_path,
@@ -1071,7 +954,7 @@ def get_pcvr_data(
             seq_max_lens=seq_max_lens,
             shuffle=False,
             buffer_batches=0,
-            row_group_list=valid_row_group_list,
+            row_group_range=(n_train_rgs, total_rgs),
             clip_vocab=clip_vocab,
         )
         valid_loader = DataLoader(
