@@ -114,21 +114,25 @@ def parse_args() -> argparse.Namespace:
                              'Lower values reduce memory usage.')
     parser.add_argument('--train_ratio', type=float, default=1.0,
                         help='Fraction of training Row Groups to use (takes the first N%)')
-    parser.add_argument('--valid_ratio', type=float, default=0.1,
-                        help='Fraction of all Row Groups used for validation (takes the tail)')
+    parser.add_argument('--valid_ratio', type=float, default=0.0,
+                        help='Fraction of all Row Groups used for validation (0 disables validation)')
     parser.add_argument('--eval_every_n_steps', type=int, default=0,
                         help='Run validation every N steps '
                              '(0 = only at the end of each epoch)')
+    parser.add_argument('--sort_train_by_timestamp', action='store_true', default=True,
+                        help='Sort training Row Groups and rows by sample-level timestamp')
+    parser.add_argument('--no_sort_train_by_timestamp', dest='sort_train_by_timestamp', action='store_false',
+                        help='Disable sample-level timestamp sorting for training')
     parser.add_argument('--seq_max_lens', type=str,
                         default='seq_a:256,seq_b:256,seq_c:512,seq_d:512',
                         help='Per-domain sequence truncation, format: seq_d:256,seq_c:128')
 
     # Model hyperparameters.
-    parser.add_argument('--d_model', type=int, default=64,
+    parser.add_argument('--d_model', type=int, default=96,
                         help='Backbone hidden dimension (output size of each block)')
     parser.add_argument('--emb_dim', type=int, default=64,
                         help='Per-Embedding-table dimension (before projection)')
-    parser.add_argument('--num_queries', type=int, default=1,
+    parser.add_argument('--num_queries', type=int, default=4,
                         help='Number of Query tokens generated independently per sequence domain')
     parser.add_argument('--num_hyformer_blocks', type=int, default=2,
                         help='Number of stacked MultiSeqHyFormerBlock layers')
@@ -379,6 +383,7 @@ def main() -> None:
         buffer_batches=args.buffer_batches,
         seed=args.seed,
         seq_max_lens=seq_max_lens,
+        sort_train_by_timestamp=args.sort_train_by_timestamp,
     )
 
     # ---- NS groups ----

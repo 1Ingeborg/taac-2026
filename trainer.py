@@ -42,7 +42,7 @@ class PCVRHyFormerRankingTrainer:
         self,
         model: nn.Module,
         train_loader: DataLoader,
-        valid_loader: DataLoader,
+        valid_loader: Optional[DataLoader],
         lr: float,
         num_epochs: int,
         device: str,
@@ -72,7 +72,7 @@ class PCVRHyFormerRankingTrainer:
     ) -> None:
         self.model: nn.Module = model
         self.train_loader: DataLoader = train_loader
-        self.valid_loader: DataLoader = valid_loader
+        self.valid_loader: Optional[DataLoader] = valid_loader
         self.writer = writer
         # schema_path is copied alongside every checkpoint so that infer.py can
         # rebuild the exact same feature schema the model was trained with.
@@ -437,8 +437,12 @@ class PCVRHyFormerRankingTrainer:
 
                 train_pbar.set_postfix({"loss": f"{loss:.4f}"})
 
-                # Step-level validation (only when eval_every_n_steps > 0).
-                if self.eval_every_n_steps > 0 and total_step % self.eval_every_n_steps == 0:
+                # Step-level validation (only when a validation loader exists).
+                if (
+                    self.valid_loader is not None
+                    and self.eval_every_n_steps > 0
+                    and total_step % self.eval_every_n_steps == 0
+                ):
                     logging.info(f"Evaluating at step {total_step}")
                     val_auc, val_logloss = self.evaluate(epoch=epoch)
                     self.model.train()
@@ -458,22 +462,26 @@ class PCVRHyFormerRankingTrainer:
 
             logging.info(f"Epoch {epoch}, Average Loss: {loss_sum / len(self.train_loader)}")
 
-            val_auc, val_logloss = self.evaluate(epoch=epoch)
-            self.model.train()
-            torch.cuda.empty_cache()
+            if self.valid_loader is None:
+                logging.info("Validation disabled; saving train-only epoch checkpoint")
+                self._save_epoch_checkpoint(epoch, total_step, float('nan'), float('nan'))
+            else:
+                val_auc, val_logloss = self.evaluate(epoch=epoch)
+                self.model.train()
+                torch.cuda.empty_cache()
 
-            logging.info(f"Epoch {epoch} Validation | AUC: {val_auc}, LogLoss: {val_logloss}")
+                logging.info(f"Epoch {epoch} Validation | AUC: {val_auc}, LogLoss: {val_logloss}")
 
-            if self.writer:
-                self.writer.add_scalar('AUC/valid', val_auc, total_step)
-                self.writer.add_scalar('LogLoss/valid', val_logloss, total_step)
+                if self.writer:
+                    self.writer.add_scalar('AUC/valid', val_auc, total_step)
+                    self.writer.add_scalar('LogLoss/valid', val_logloss, total_step)
 
-            self._save_epoch_checkpoint(epoch, total_step, val_auc, val_logloss)
-            self._handle_validation_result(epoch, total_step, val_auc, val_logloss)
+                self._save_epoch_checkpoint(epoch, total_step, val_auc, val_logloss)
+                self._handle_validation_result(epoch, total_step, val_auc, val_logloss)
 
-            if self.early_stopping.early_stop:
-                logging.info(f"Early stopping at epoch {epoch}")
-                break
+                if self.early_stopping.early_stop:
+                    logging.info(f"Early stopping at epoch {epoch}")
+                    break
 
             # After the configured epoch, reinitialize high-cardinality sparse
             # params (Embeddings) as a form of cold restart to reduce overfit.
@@ -597,6 +605,8 @@ class PCVRHyFormerRankingTrainer:
         NaN predictions (which can arise from exploding gradients) are filtered
         out before computing both metrics.
         """
+        if self.valid_loader is None:
+            raise RuntimeError("Validation is disabled because valid_loader is None")
         print("Start Evaluation (PCVRHyFormer) - validation")
         if self.ema is not None:
             self.ema.apply_shadow(self.model)

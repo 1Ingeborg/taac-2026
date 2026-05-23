@@ -1687,9 +1687,9 @@ class PCVRHyFormer(nn.Module):
         item_int_feature_ids: Optional[List[int]] = None,
         user_dense_feature_specs: Optional[List[Tuple[int, int, int]]] = None,
         # Model hyperparameters
-        d_model: int = 64,
+        d_model: int = 96,
         emb_dim: int = 64,
-        num_queries: int = 1,
+        num_queries: int = 4,
         num_hyformer_blocks: int = 2,
         num_heads: int = 4,
         seq_encoder_type: str = 'transformer',

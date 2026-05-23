@@ -45,9 +45,9 @@ logging.basicConfig(
 # Ideally, inference should always use the train_config.json saved with checkpoint.
 _FALLBACK_MODEL_CFG = {
     # Basic model config
-    "d_model": 64,
+    "d_model": 96,
     "emb_dim": 64,
-    "num_queries": 1,
+    "num_queries": 4,
     "num_hyformer_blocks": 2,
     "num_heads": 4,
     "seq_encoder_type": "transformer",
